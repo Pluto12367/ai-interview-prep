@@ -302,7 +302,8 @@ function showChat() {
   (iv.gradings || []).forEach((g, i) => {
     const line = document.createElement("div");
     line.className = "grade-line";
-    line.innerHTML = `第 ${i + 1} 轮评分：<b>${g.grade}/10</b> · ${g.feedback}`;
+    const fb = typeof g.feedback === "string" ? g.feedback : (g.feedback ? JSON.stringify(g.feedback) : "");
+    line.innerHTML = `第 ${i + 1} 轮评分：<b>${g.grade ?? "-"}/10</b> · ${fb}`;
     chat.appendChild(line);
   });
   if (!iv.finished) {
@@ -315,14 +316,27 @@ function showChat() {
   chat.scrollTop = chat.scrollHeight;
 }
 
+async function apiErr(r) {
+  // 把任意非 2xx 响应转成可读的错误文本（detail 可能是字符串/数组/对象/HTML）
+  try {
+    const d = await r.json();
+    if (d && typeof d === "object") {
+      const dt = d.detail;
+      if (typeof dt === "string") return dt;
+      return dt ? JSON.stringify(dt) : r.statusText;
+    }
+    return JSON.stringify(d);
+  } catch { return `HTTP ${r.status} ${r.statusText || ""}`.trim(); }
+}
+
 async function sendAnswer(text) {
   text = (text || "").trim();
-  if (!text || !iv) return;
+  if (!text || !iv || iv.finished) return;
   const r = await fetch(`/api/interviews/${iv.id}/answer`, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ answer: text })
   });
-  if (!r.ok) { const d = await r.json(); alert(d.detail || "发送失败"); return; }
+  if (!r.ok) { alert(await apiErr(r)); return; }
   iv = await r.json();
   showChat();
   if (iv.finished) renderReport(iv);
@@ -335,24 +349,30 @@ async function forceEnd() {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ answer: "__FORCE_END__" })
   });
-  if (!r.ok) { const d = await r.json(); alert(d.detail || "结束失败"); return; }
+  if (!r.ok) { alert(await apiErr(r)); return; }
   iv = await r.json();
   showChat();
   if (iv.finished) renderReport(iv);
 }
 
+const asList = v => Array.isArray(v) ? v : (typeof v === "string" ? [v] : []);
+const asText = v => typeof v === "string" ? v : (v ? JSON.stringify(v) : "—");
+
 function renderReport(iv) {
   const rep = iv.report || {};
   const box = document.getElementById("ivReport");
+  const ul = items => { const arr = asList(items); return arr.length ? arr.map(i => `<li>${asText(i)}</li>`).join("") : "<li>—</li>"; };
   box.innerHTML = `
     <div class="report-box">
-      <div>综合评分：<span class="score">${rep.overall_score ?? "-"}</span>/100</div>
-      <h4>整体评价</h4><div>${rep.summary || "—"}</div>
-      <h4>💪 亮点</h4><ul>${(rep.highlights || []).map(h => `<li>${h}</li>`).join("") || "<li>—</li>"}</ul>
-      <h4>✅ 做得好的</h4><ul>${(rep.strengths || []).map(s => `<li>${s}</li>`).join("") || "<li>—</li>"}</ul>
-      <h4>⚠️ 待改进</h4><ul>${(rep.weaknesses || []).map(w => `<li>${w}</li>`).join("") || "<li>—</li>"}</ul>
-      <h4>📌 建议</h4><ul>${(rep.suggestions || []).map(s => `<li>${s}</li>`).join("") || "<li>—</li>"}</ul>
+      <div>综合评分：<span class="score">${asText(rep.overall_score) === "—" ? "-" : asText(rep.overall_score)}</span>/100</div>
+      <h4>整体评价</h4><div>${asText(rep.summary)}</div>
+      <h4>💪 亮点</h4><ul>${ul(rep.highlights)}</ul>
+      <h4>✅ 做得好的</h4><ul>${ul(rep.strengths)}</ul>
+      <h4>⚠️ 待改进</h4><ul>${ul(rep.weaknesses)}</ul>
+      <h4>📌 建议</h4><ul>${ul(rep.suggestions)}</ul>
     </div>`;
+  const endBtn = document.getElementById("ivEnd");
+  if (endBtn) endBtn.disabled = true;
 }
 </script>
 </body>
