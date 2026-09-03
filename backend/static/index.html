@@ -45,6 +45,24 @@
   .task.done .t-text { text-decoration: line-through; color: #b2bec3; }
   .task input { margin-top: 3px; }
   .actions { display: flex; gap: 10px; flex-wrap: wrap; }
+  /* 模拟面试 */
+  .interview-panel { border-top: 1px dashed #dfe6e9; margin-top: 14px; padding-top: 12px; }
+  .chat { max-height: 340px; overflow-y: auto; background: #fff; border: 1px solid #dfe6e9; border-radius: 8px; padding: 12px; margin: 10px 0; }
+  .msg { margin-bottom: 10px; }
+  .msg .who { font-size: 12px; font-weight: bold; margin-bottom: 2px; }
+  .msg.interviewer .who { color: #0984e3; }
+  .msg.user .who { color: #00b894; }
+  .msg .bubble { font-size: 13.5px; line-height: 1.7; background: #f8f9fa; border-radius: 8px; padding: 8px 12px; display: inline-block; max-width: 92%; white-space: pre-wrap; }
+  .grade-line { font-size: 12px; color: #636e72; margin: 2px 0 6px; }
+  .grade-line b { color: #d63031; }
+  .report-box { background: #f1f2f6; border-radius: 8px; padding: 14px; font-size: 13.5px; line-height: 1.8; }
+  .report-box h4 { color: #0984e3; margin: 10px 0 4px; }
+  .report-box .score { font-size: 26px; font-weight: bold; color: #d63031; }
+  .report-box ul { margin: 4px 0 0 18px; }
+  .chat-input-row { display: flex; gap: 8px; margin-top: 6px; }
+  .chat-input-row input { flex: 1; padding: 9px; border: 1px solid #dfe6e9; border-radius: 6px; font-size: 14px; }
+  .chat-input-row button { margin-top: 0; padding: 9px 18px; }
+  .btn-sm { padding: 5px 12px; font-size: 12px; margin-top: 0; margin-left: 8px; }
 </style>
 </head>
 <body>
@@ -195,6 +213,7 @@ async function showQuestions() {
         <div class="t-head">${a.topic}<span class="badge ${a.probability}">${a.probability === "high" ? "高频" : a.probability === "mid" ? "中频" : "低频"}</span></div>
         <div class="t-meta">${meta} ${a.evidence}</div>
         ${list}
+        <div><button class="btn-sm" onclick="startInterview('${a.topic.replace(/'/g, "\\'")}')">🎤 模拟面试</button></div>
       </div>`;
   }).join("");
 }
@@ -233,6 +252,108 @@ $("btnExport").addEventListener("click", () => {
 });
 
 $("btnReset").addEventListener("click", () => location.reload());
+
+/* ===== 模拟面试 ===== */
+let iv = null; // {id, finished, transcript, gradings, report, topic}
+
+async function startInterview(topic) {
+  const r = await fetch(`/api/analyses/${analysisId}/interviews`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ topic, max_rounds: 3 })
+  });
+  if (!r.ok) { const d = await r.json(); alert(d.detail || "发起面试失败"); return; }
+  iv = await r.json(); iv.topic = topic;
+  ivPanel();
+  showChat();
+  if (iv.finished) renderReport(iv);
+}
+
+function ivPanel() {
+  let panel = document.getElementById("ivPanel");
+  if (!panel) {
+    panel = document.createElement("div");
+    panel.id = "ivPanel";
+    panel.className = "interview-panel";
+    panel.innerHTML = `
+      <h2 style="font-size:14px;color:#0984e3">🎤 模拟面试 · <span id="ivTopic"></span>
+        <button class="btn-sm" id="ivEnd" style="margin-left:12px">结束并评分</button></h2>
+      <div class="chat" id="ivChat"></div>
+      <div id="ivReport"></div>
+      <div class="chat-input-row hidden" id="ivInputRow">
+        <input id="ivInput" placeholder="输入你的回答，回车发送…">
+        <button id="ivSend">发送</button>
+      </div>`;
+    const topics = document.getElementById("resultCard");
+    topics.appendChild(panel);
+    document.getElementById("ivEnd").addEventListener("click", forceEnd);
+    document.getElementById("ivSend").addEventListener("click", () => sendAnswer(document.getElementById("ivInput").value));
+    document.getElementById("ivInput").addEventListener("keydown", e => { if (e.key === "Enter") sendAnswer(e.target.value); });
+  }
+  document.getElementById("ivTopic").textContent = iv.topic;
+  document.getElementById("ivPanel").scrollIntoView({ behavior: "smooth" });
+}
+
+function showChat() {
+  const chat = document.getElementById("ivChat");
+  const who = { interviewer: "🧑‍💼 面试官", user: "🙋 你" };
+  chat.innerHTML = (iv.transcript || []).map(m =>
+    `<div class="msg ${m.role}"><div class="who">${who[m.role]}</div><div class="bubble">${m.content}</div></div>`).join("");
+  // 逐轮评分显示在对应回答旁（简化：统一列在消息后）
+  (iv.gradings || []).forEach((g, i) => {
+    const line = document.createElement("div");
+    line.className = "grade-line";
+    line.innerHTML = `第 ${i + 1} 轮评分：<b>${g.grade}/10</b> · ${g.feedback}`;
+    chat.appendChild(line);
+  });
+  if (!iv.finished) {
+    document.getElementById("ivInputRow").classList.remove("hidden");
+    const inp = document.getElementById("ivInput");
+    inp.value = ""; inp.focus();
+  } else {
+    document.getElementById("ivInputRow").classList.add("hidden");
+  }
+  chat.scrollTop = chat.scrollHeight;
+}
+
+async function sendAnswer(text) {
+  text = (text || "").trim();
+  if (!text || !iv) return;
+  const r = await fetch(`/api/interviews/${iv.id}/answer`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ answer: text })
+  });
+  if (!r.ok) { const d = await r.json(); alert(d.detail || "发送失败"); return; }
+  iv = await r.json();
+  showChat();
+  if (iv.finished) renderReport(iv);
+}
+
+async function forceEnd() {
+  if (!iv || iv.finished) return;
+  if (!confirm("提前结束并生成评分报告？")) return;
+  const r = await fetch(`/api/interviews/${iv.id}/answer`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ answer: "__FORCE_END__" })
+  });
+  if (!r.ok) { const d = await r.json(); alert(d.detail || "结束失败"); return; }
+  iv = await r.json();
+  showChat();
+  if (iv.finished) renderReport(iv);
+}
+
+function renderReport(iv) {
+  const rep = iv.report || {};
+  const box = document.getElementById("ivReport");
+  box.innerHTML = `
+    <div class="report-box">
+      <div>综合评分：<span class="score">${rep.overall_score ?? "-"}</span>/100</div>
+      <h4>整体评价</h4><div>${rep.summary || "—"}</div>
+      <h4>💪 亮点</h4><ul>${(rep.highlights || []).map(h => `<li>${h}</li>`).join("") || "<li>—</li>"}</ul>
+      <h4>✅ 做得好的</h4><ul>${(rep.strengths || []).map(s => `<li>${s}</li>`).join("") || "<li>—</li>"}</ul>
+      <h4>⚠️ 待改进</h4><ul>${(rep.weaknesses || []).map(w => `<li>${w}</li>`).join("") || "<li>—</li>"}</ul>
+      <h4>📌 建议</h4><ul>${(rep.suggestions || []).map(s => `<li>${s}</li>`).join("") || "<li>—</li>"}</ul>
+    </div>`;
+}
 </script>
 </body>
 </html>

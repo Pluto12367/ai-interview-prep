@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .config import get_settings
 from .db import get_engine
-from .routers import prep, study
+from .routers import interview, prep, study
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -19,6 +19,7 @@ app.add_middleware(
 )
 app.include_router(prep.router)
 app.include_router(study.router)
+app.include_router(interview.router)
 
 static_dir = Path(__file__).parent.parent / "static"
 app.mount("/", StaticFiles(directory=str(static_dir), html=True), name="static")

@@ -46,6 +46,13 @@ class FakeClient:
 
     name = "fake"
 
+    @staticmethod
+    def _last_msg(transcript: list[dict], role: str) -> str:
+        for m in reversed(transcript):
+            if m.get("role") == role:
+                return m.get("content", "")
+        return ""
+
     def chat_json(self, system: str, user: str, temperature: float = 0.2) -> dict:
         if "jd_parse" in system:
             return {
@@ -94,6 +101,37 @@ class FakeClient:
                      "reference_answer": f"【{topic} 优化思路】先量化现状（建立评估指标），再定位瓶颈，"
                                          "然后按收益/成本排序逐项优化，最后回归验证。"},
                 ]
+            }
+        if "interviewer_ask" in system:
+            # 解析对话记录（机器标记行），决定开场还是追问
+            transcript = []
+            marker = "对话记录(JSON)："
+            if marker in user:
+                seg = user.split(marker, 1)[1].strip()
+                try:
+                    transcript = json.loads(seg)
+                except json.JSONDecodeError:
+                    transcript = []
+            topic = "该考点"
+            for line in user.splitlines():
+                if line.startswith("聚焦考点："):
+                    topic = line.replace("聚焦考点：", "").strip()
+                    break
+            n_iv = sum(1 for m in transcript if m.get("role") == "interviewer")
+            if n_iv == 0:
+                return {"question": f"请结合你简历里的相关经历，先谈谈你对「{topic}」的理解和实践。"}
+            last_user = FakeClient._last_msg(transcript, "user")
+            return {"question": f"你刚才提到「{last_user[:40]}」，能再展开讲讲当时的方案取舍和理由吗？"}
+        if "interviewer_judge" in system:
+            return {"grade": 7, "feedback": "方向正确，建议补充具体场景与权衡细节。", "decision": "continue"}
+        if "interview_score" in system:
+            return {
+                "overall_score": 78,
+                "summary": "整体表现中上。对核心概念有基本理解，能结合经历展开，但回答深度与结构化程度有待提升，部分论述缺少数据与权衡细节。",
+                "strengths": ["能结合自己的实习经历作答", "概念方向基本正确"],
+                "weaknesses": ["追问后深入不够", "缺少量化与对比"],
+                "suggestions": ["用 STAR 法则组织项目回答", "多练 trade-off 类问题"],
+                "highlights": ["对检索链路的整体理解到位"],
             }
         return {}
 

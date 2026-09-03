@@ -76,6 +76,24 @@ class StudyTask(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
+class Interview(Base):
+    """一次模拟面试会话。逐轮对话状态存 LangGraph checkpointer（data/graph.db），
+    本表只存会话元信息与最终报告，便于列表展示。"""
+
+    __tablename__ = "interviews"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    analysis_id: Mapped[int] = mapped_column(ForeignKey("analyses.id"), index=True)
+    topic: Mapped[str] = mapped_column(String(255))
+    status: Mapped[str] = mapped_column(String(16), default="active")  # active / finished / failed
+    max_rounds: Mapped[int] = mapped_column(default=3)
+    report: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    analysis: Mapped["Analysis"] = relationship()
+
+
 _engine = None
 _SessionLocal = None
 
