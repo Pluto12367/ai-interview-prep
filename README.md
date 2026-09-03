@@ -1,0 +1,140 @@
+# 🎯 AI 面试小助手
+
+> 输入简历 + 目标岗位 JD → LangGraph Agent 拆解考点、三色标记掌握状态 → RAG 双路径出题 → 学习计划打卡 → 一键导出复习册
+
+![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
+![LangGraph](https://img.shields.io/badge/LangGraph-Agent编排-1C3C3C)
+![Chroma](https://img.shields.io/badge/Chroma-向量库-FF6F61)
+![License](https://img.shields.io/badge/License-MIT-green)
+
+一个端到端的求职备考 Agent 应用：把「备考」这件事实拆成多个 Agent 节点编排，每个节点产出结构化数据供下游消费——而不是一个聊天机器人套壳。本项目为作者本人秋招自用而建，功能全部来自真实备考需求。
+
+An end-to-end interview-prep Agent app: parses your resume & target JD, decomposes exam topics with a coverage matrix, generates questions via a dual-path RAG pipeline, and builds a daily study plan.
+
+## ✨ 核心功能
+
+- **JD 考点拆解**：解析 JD 中的硬性要求与隐含信号，拆成 5-12 个可练习的考点，按考察概率排序
+- **简历三色对齐**：逐考点对照简历标记 ✅已覆盖 / ⚠️需补强 / ❌盲区，附简历原文依据与备考建议——一眼看出该练什么
+- **RAG 双路径出题**：考点命中本地知识库（相似度过阈值）则基于你的笔记出题并附引用；未命中则自由生成，并把好题回沉知识库，越用越准
+- **学习计划**：盲区优先、高频优先排序，均分到 N 天，逐题打卡
+- **Markdown 复习册导出**：考点清单 + 全部题目答案，手机可刷
+- **工程可用性**：LLM 主备双通道自动降级；fake 模式无 Key 也能全链路联调
+
+## 🏗 架构
+
+```
+┌──────────────────────────────────────────────┐
+│  前端（原生 HTML/JS，轮询进度）                 │
+│  上传简历 → 粘贴JD → 考点看板 → 出题 → 打卡    │
+└──────────────────┬───────────────────────────┘
+                   │ REST
+┌──────────────────▼───────────────────────────┐
+│  FastAPI                                      │
+│  ┌────────────────────────────────────────┐  │
+│  │ LangGraph 编排层                        │  │
+│  │  备考图: JD解析 → 考点拆解 → 简历对齐    │  │
+│  │  出题图: 知识库检索 → 双路径生成 → 回沉   │  │
+│  └────────────────────────────────────────┘  │
+│  LLM 接入层: OpenAI兼容协议 / 主备降级 / fake  │
+└───────┬──────────────────────┬───────────────┘
+        │                      │
+  ┌─────▼─────┐        ┌──────▼───────┐
+  │  SQLite   │        │ Chroma 向量库 │
+  │ 简历/JD/   │        │ 知识笔记/生成 │
+  │ 题目/打卡  │        │ 题目(回沉)    │
+  └───────────┘        └──────────────┘
+        │
+  LLM API（DeepSeek / GLM，embedding 走 GLM embedding-3）
+```
+
+## 🧠 设计亮点
+
+1. **多子图编排而非单一大 Prompt**：备考图与出题图独立成图，节点间用共享 State 传递结构化 JSON。每步的输入输出可独立测试，失败可定位到具体节点，也方便单独迭代某个环节的 Prompt。
+2. **RAG 双路径 + 回沉机制**：检索分数过阈值走「基于知识库出题」（题目贴笔记、附引用），否则走「自由生成」并把生成的题回沉向量库——知识库随使用自动生长，缓解冷启动。
+3. **按语义结构切块**：Markdown 笔记按二级标题切块，保留知识点的语义完整性，而非定长滑窗硬切。
+4. **弱命中拦截**：RAG 命中阈值（0.48）实测调优——低于阈值的弱相关片段会被拦截，避免「考点是A、题目问B」的缝合题。
+5. **LLM 接入层抽象**：统一 OpenAI 兼容协议，主模型任何异常（网络/限流/Key 失效）自动降级备用模型；fake 模式返回确定性固定数据，无 Key 也能跑通全链路，方便开发与 CI。
+6. **成本意识**：后台线程 + 轮询做异步分析；出题逐考点串行触发，进度可见且不放大并发成本。
+
+## 🚀 快速开始
+
+```bash
+git clone https://github.com/Pluto12367/ai-interview-prep.git
+cd ai-interview-prep
+py -3.13 -m venv .venv
+.venv/Scripts/pip install -r requirements.txt
+copy .env.example .env      # 填入 GLM_API_KEY / DEEPSEEK_API_KEY；或先用 fake 模式联调
+
+cd backend
+..\.venv\Scripts\python -m app.kb.ingest ../knowledge   # 知识库入库
+..\.venv\Scripts\python -m uvicorn app.main:app --reload
+```
+
+打开 http://127.0.0.1:8000 ，上传 `samples/sample_resume.pdf`、粘贴 `samples/sample_jd.md` 中的 JD 全文，即可体验完整流程。
+
+> fake 模式（无需任何 Key）：`.env` 中设 `LLM_PROVIDER=fake`、`EMBEDDING_PROVIDER=fake`、`RAG_HIT_THRESHOLD=0.08`。
+
+## 📁 项目结构
+
+```
+backend/
+  app/
+    config.py            # pydantic-settings 配置
+    db.py                # SQLAlchemy 模型（简历/JD/分析/题目/打卡）
+    llm/client.py        # LLM 接入层：主备降级 + fake 模式
+    kb/
+      store.py           # Chroma 封装 + embedding 抽象
+      ingest.py          # Markdown 按二级标题切块入库 / 生成题回沉
+    agents/
+      prompts.py         # 全部 Prompt（带任务标记，fake 模式依赖）
+      prep_graph.py      # 备考子图：JD解析→考点拆解→简历对齐
+      question_graph.py  # 出题子图：检索→双路径生成→回沉
+    routers/             # prep / study 两组 REST API
+    services/pdf_parser.py
+    static/index.html    # 前端页面
+knowledge/               # 种子知识笔记（RAG/Agent/Prompt/评测）
+samples/                 # 示例简历 PDF + 示例 JD
+scripts/                 # 示例简历生成脚本
+```
+
+## 📚 知识库冷启动
+
+三源汇入，边用边长：
+
+1. **种子笔记**（`knowledge/`）：RAG、Agent 与 LangGraph、Prompt 与结构化输出、LLM 工程与评测
+2. **个人沉淀**：把自己的实习笔记 / 面经整理成 Markdown 放进目录，一条命令入库
+3. **Agent 回沉**：出题图自由生成的题目自动写回向量库
+
+```bash
+cd backend && ..\.venv\Scripts\python -m app.kb.ingest ../knowledge
+```
+
+## 🔌 API 一览
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | /api/resumes | 上传 PDF 简历，返回 id 与提取字数 |
+| POST | /api/jds | 创建 JD |
+| POST | /api/analyses | 触发备考分析（后台异步执行） |
+| GET | /api/analyses/{id} | 轮询进度与结果 |
+| POST | /api/analyses/{id}/questions | 对单考点出题（RAG 双路径） |
+| POST | /api/plan | 生成学习计划（盲区优先、高频优先） |
+| GET | /api/analyses/{id}/plan | 按天查看计划 |
+| POST | /api/tasks/{id}/toggle | 打卡/取消 |
+| GET | /api/analyses/{id}/export | 导出 Markdown 复习册 |
+| GET | /api/kb/status | 知识库片段数 |
+
+## 🗺 Roadmap
+
+- [x] JD 考点拆解与简历三色对齐
+- [x] RAG 双路径出题 + 生成题回沉
+- [x] 学习计划打卡 / Markdown 复习册导出
+- [ ] 模拟面试官：LangGraph 状态机多轮追问 + 逐题评分
+- [ ] 面试复盘诊断：真实面试问答 → 薄弱点定位 → 定向补练
+- [ ] SSE 流式输出
+- [ ] 评测集与 Prompt 回归（LLM-as-judge）
+
+## 📄 License
+
+[MIT](LICENSE)

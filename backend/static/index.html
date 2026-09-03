@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI 面试小助手</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: "Microsoft YaHei", system-ui, sans-serif; background: #f5f6fa; color: #2d3436; }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 24px 16px 60px; }
+  h1 { font-size: 22px; margin-bottom: 4px; }
+  .sub { color: #636e72; font-size: 13px; margin-bottom: 24px; }
+  .card { background: #fff; border-radius: 10px; padding: 20px; margin-bottom: 16px; box-shadow: 0 1px 4px rgba(0,0,0,.06); }
+  .card h2 { font-size: 15px; margin-bottom: 12px; color: #0984e3; }
+  label { display: block; font-size: 13px; margin: 10px 0 4px; color: #636e72; }
+  input[type=file], input[type=text], input[type=number] { width: 100%; font-size: 14px; }
+  textarea { width: 100%; min-height: 120px; padding: 10px; border: 1px solid #dfe6e9; border-radius: 6px; font-size: 14px; resize: vertical; }
+  textarea:focus, input:focus { outline: 2px solid #74b9ff; border-color: transparent; }
+  button { background: #0984e3; color: #fff; border: none; border-radius: 6px; padding: 10px 22px; font-size: 14px; cursor: pointer; margin-top: 12px; }
+  button:disabled { background: #b2bec3; cursor: not-allowed; }
+  button.ghost { background: #fff; color: #0984e3; border: 1px solid #0984e3; }
+  .row { display: flex; gap: 12px; }
+  .row > * { flex: 1; }
+  #events { font-size: 13px; color: #636e72; line-height: 1.9; min-height: 24px; }
+  .topic { border-left: 4px solid #ccc; padding: 10px 14px; margin-bottom: 10px; background: #fafafa; border-radius: 0 6px 6px 0; }
+  .topic.covered { border-color: #00b894; }
+  .topic.partial { border-color: #fdcb6e; }
+  .topic.gap { border-color: #d63031; }
+  .topic .t-head { font-weight: bold; font-size: 14px; }
+  .topic .t-meta { font-size: 12px; color: #636e72; margin: 4px 0; }
+  .topic .t-body { font-size: 13px; line-height: 1.7; }
+  .badge { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 10px; margin-left: 8px; }
+  .badge.high { background: #ffeaa7; } .badge.mid { background: #dfe6e9; } .badge.low { background: #f1f2f6; color: #999; }
+  .tag { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 4px; margin-left: 6px; background: #a29bfe; color: #fff; }
+  .tag.rag { background: #00b894; }
+  .hidden { display: none; }
+  .pos { font-size: 16px; font-weight: bold; margin-bottom: 10px; }
+  .qa { background: #f8f9fa; border-radius: 6px; padding: 12px 14px; margin: 10px 0; font-size: 13px; line-height: 1.8; }
+  .qa .q { font-weight: bold; }
+  .qa .a { color: #555; margin-top: 6px; }
+  details summary { cursor: pointer; color: #0984e3; font-size: 12px; }
+  .daybox { border: 1px solid #dfe6e9; border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; }
+  .daybox .d-head { font-weight: bold; font-size: 14px; margin-bottom: 6px; }
+  .task { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; padding: 4px 0; }
+  .task.done .t-text { text-decoration: line-through; color: #b2bec3; }
+  .task input { margin-top: 3px; }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>🎯 AI 面试小助手</h1>
+  <div class="sub">JD + 简历 → 考点清单 → 出题 → 学习计划 · <span id="kbInfo"></span></div>
+
+  <div class="card">
+    <h2>1. 上传简历（PDF）</h2>
+    <input type="file" id="resumeFile" accept=".pdf">
+    <div id="resumeInfo" class="t-meta hidden"></div>
+  </div>
+
+  <div class="card">
+    <h2>2. 粘贴岗位 JD</h2>
+    <div class="row">
+      <div><label>岗位名称</label><input type="text" id="jdTitle" placeholder="如：Agent 开发工程师"></div>
+      <div><label>公司（可选）</label><input type="text" id="jdCompany"></div>
+    </div>
+    <label>JD 全文</label>
+    <textarea id="jdContent" placeholder="粘贴招聘 JD 全文…"></textarea>
+  </div>
+
+  <div class="card">
+    <h2>3. 开始分析</h2>
+    <button id="btnRun" disabled>开始备考分析</button>
+    <button id="btnReset" class="ghost">重置</button>
+    <div id="events"></div>
+  </div>
+
+  <div class="card hidden" id="resultCard">
+    <h2>📋 备考考点清单</h2>
+    <div class="pos" id="posName"></div>
+    <div id="topics"></div>
+    <div class="actions">
+      <button id="btnGen" class="ghost">📝 为盲区/需补强考点出题</button>
+      <button id="btnPlan" class="ghost">📅 生成学习计划</button>
+      <button id="btnExport" class="ghost">⬇️ 导出复习册</button>
+    </div>
+    <div id="genProgress" class="t-meta"></div>
+  </div>
+
+  <div class="card hidden" id="planCard">
+    <h2>📅 每日练习计划</h2>
+    <div class="row" style="align-items:flex-end">
+      <div><label>计划天数</label><input type="number" id="planDays" value="7" min="1" max="60"></div>
+      <div style="flex:0"><button id="btnPlan2">生成 / 重排计划</button></div>
+    </div>
+    <div id="planList"></div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let resumeId = null, analysisId = null, result = null;
+
+fetch("/api/kb/status").then(r => r.json())
+  .then(d => $("kbInfo").textContent = `知识库：${d.chunks} 个片段`);
+
+$("resumeFile").addEventListener("change", async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const fd = new FormData(); fd.append("file", f);
+  $("resumeInfo").classList.remove("hidden");
+  $("resumeInfo").textContent = "上传解析中…";
+  const r = await fetch("/api/resumes", { method: "POST", body: fd });
+  const d = await r.json();
+  if (r.ok) { resumeId = d.id; $("resumeInfo").textContent = `✅ ${d.filename}（提取 ${d.chars} 字）`; }
+  else { $("resumeInfo").textContent = `❌ ${d.detail}`; resumeId = null; }
+  refresh();
+});
+
+$("jdContent").addEventListener("input", refresh);
+function refresh() { $("btnRun").disabled = !(resumeId && $("jdContent").value.trim().length >= 30); }
+
+$("btnRun").addEventListener("click", async () => {
+  $("btnRun").disabled = true;
+  $("events").textContent = "";
+  $("resultCard").classList.add("hidden");
+  $("planCard").classList.add("hidden");
+  const jdR = await fetch("/api/jds", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title: $("jdTitle").value, company: $("jdCompany").value, content: $("jdContent").value })
+  });
+  const jd = await jdR.json();
+  const aR = await fetch("/api/analyses", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ jd_id: jd.id, resume_id: resumeId })
+  });
+  const a = await aR.json();
+  analysisId = a.id;
+  poll(a.id);
+});
+
+async function poll(id) {
+  const d = await (await fetch(`/api/analyses/${id}`)).json();
+  $("events").innerHTML = d.events.map(e => `▸ ${e.message}`).join("<br>");
+  if (d.status === "running") { setTimeout(() => poll(id), 1200); return; }
+  if (d.status === "failed") { $("events").innerHTML += `<br>❌ 分析失败：${d.error}`; refresh(); return; }
+  result = d.result;
+  render(result);
+  refresh();
+  showQuestions();
+}
+
+function render(r) {
+  $("posName").textContent = r.position || "未知岗位";
+  const statusText = { covered: "✅ 已覆盖", partial: "⚠️ 需补强", gap: "❌ 盲区" };
+  $("topics").innerHTML = r.alignments.map(a => `
+    <div class="topic ${a.status}">
+      <div class="t-head">${a.topic}<span class="badge ${a.probability}">${a.probability === "high" ? "高频" : a.probability === "mid" ? "中频" : "低频"}</span></div>
+      <div class="t-meta">${statusText[a.status]}</div>
+      <div class="t-body">依据：${a.evidence}${a.suggestion ? `<br>建议：${a.suggestion}` : ""}</div>
+    </div>`).join("");
+  $("resultCard").classList.remove("hidden");
+}
+
+/* ===== 出题 ===== */
+$("btnGen").addEventListener("click", async () => {
+  $("btnGen").disabled = true;
+  const targets = result.alignments.filter(a => a.status !== "covered").map(a => a.topic);
+  if (!targets.length) { $("genProgress").textContent = "没有盲区/需补强考点 🎉"; $("btnGen").disabled = false; return; }
+  for (let i = 0; i < targets.length; i++) {
+    $("genProgress").textContent = `出题中 (${i + 1}/${targets.length})：${targets[i]}…`;
+    await fetch(`/api/analyses/${analysisId}/questions`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ topic: targets[i], count: 2 })
+    });
+  }
+  $("genProgress").textContent = `✅ 已为 ${targets.length} 个考点生成题目`;
+  $("btnGen").disabled = false;
+  showQuestions();
+});
+
+async function showQuestions() {
+  const qs = await (await fetch(`/api/analyses/${analysisId}/questions`)).json();
+  const byTopic = {};
+  qs.forEach(q => (byTopic[q.topic] = byTopic[q.topic] || []).push(q));
+  $("topics").innerHTML = result.alignments.map(a => {
+    const list = (byTopic[a.topic] || []).map(q => `
+      <div class="qa">
+        <div class="q">${q.question}<span class="tag ${q.source === "rag" ? "rag" : ""}">${q.source === "rag" ? "RAG·知识库" : "AI生成"}</span></div>
+        <details><summary>参考答案</summary><div class="a">${q.reference_answer}</div></details>
+      </div>`).join("");
+    const meta = { covered: "✅", partial: "⚠️", gap: "❌" }[a.status];
+    return `
+      <div class="topic ${a.status}">
+        <div class="t-head">${a.topic}<span class="badge ${a.probability}">${a.probability === "high" ? "高频" : a.probability === "mid" ? "中频" : "低频"}</span></div>
+        <div class="t-meta">${meta} ${a.evidence}</div>
+        ${list}
+      </div>`;
+  }).join("");
+}
+
+/* ===== 学习计划 ===== */
+$("btnPlan").addEventListener("click", () => { $("planCard").classList.remove("hidden"); $("planCard").scrollIntoView({behavior:"smooth"}); makePlan(); });
+$("btnPlan2").addEventListener("click", makePlan);
+
+async function makePlan() {
+  const r = await fetch("/api/plan", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ analysis_id: analysisId, days: parseInt($("planDays").value) || 7 })
+  });
+  const d = await r.json();
+  if (!r.ok) { $("planList").textContent = d.detail; return; }
+  $("planList").textContent = `已排 ${d.created} 题 / ${d.days} 天`;
+  const plan = await (await fetch(`/api/analyses/${analysisId}/plan`)).json();
+  $("planList").innerHTML = plan.map(day => `
+    <div class="daybox">
+      <div class="d-head">Day ${day.day + 1} · ${day.date}</div>
+      ${day.tasks.map(t => `
+        <div class="task ${t.done ? "done" : ""}">
+          <input type="checkbox" ${t.done ? "checked" : ""} onchange="toggleTask(${t.task_id})">
+          <div class="t-text"><b>[${t.topic}]</b> ${t.question}</div>
+        </div>`).join("")}
+    </div>`).join("");
+}
+
+window.toggleTask = async function (id) {
+  await fetch(`/api/tasks/${id}/toggle`, { method: "POST" });
+  makePlan();
+};
+
+$("btnExport").addEventListener("click", () => {
+  window.open(`/api/analyses/${analysisId}/export`, "_blank");
+});
+
+$("btnReset").addEventListener("click", () => location.reload());
+</script>
+</body>
+</html>
