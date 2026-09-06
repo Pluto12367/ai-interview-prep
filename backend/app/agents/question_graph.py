@@ -27,7 +27,11 @@ class QuestionState(TypedDict):
 
 
 def retrieve_node(state: QuestionState) -> dict:
-    hits = get_kb().query(state["topic"], k=get_settings().rag_top_k)
+    try:
+        hits = get_kb().query(state["topic"], k=get_settings().rag_top_k)
+    except Exception as e:  # noqa: BLE001 embedding 服务失败/维度不匹配时降级为自由生成
+        logger.warning("知识库检索失败，降级为自由生成: %s", e)
+        hits = []
     threshold = get_settings().rag_hit_threshold
     good = [h for h in hits if h["score"] >= threshold]
     used_rag = len(good) > 0
@@ -45,7 +49,7 @@ def generate_node(state: QuestionState) -> dict:
         user = f"考点：{state['topic']}\n需要出题数量：{state['count']}\n\n知识库片段：\n{ctx}"
     else:
         user = f"考点：{state['topic']}\n需要出题数量：{state['count']}\n\n（无知识库片段，基于专业知识出题）"
-    result = get_llm().chat_json(prompts.QUESTION_GEN_SYSTEM, user)
+    result = get_llm().chat_json(prompts.QUESTION_GEN_SYSTEM, user, task="question_gen")
     questions = result.get("questions", [])[: state["count"]]
     return {"questions": questions}
 

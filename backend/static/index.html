@@ -117,10 +117,39 @@
 
 <script>
 const $ = id => document.getElementById(id);
-let resumeId = null, analysisId = null, result = null;
+let resumeId = null, analysisId = null, result = null, iv = null;
 
-fetch("/api/kb/status").then(r => r.json())
-  .then(d => $("kbInfo").textContent = `知识库：${d.chunks} 个片段`);
+/* ===== 工具 ===== */
+const esc = s => String(s ?? "").replace(/[&<>"']/g,
+  c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const asList = v => Array.isArray(v) ? v : (typeof v === "string" ? [v] : []);
+const asText = v => typeof v === "string" ? v : (v ? JSON.stringify(v) : "—");
+const escText = v => esc(asText(v));
+
+async function apiErr(r) {
+  // 把任意非 2xx 响应转成可读的错误文本（detail 可能是字符串/数组/对象）
+  try {
+    const d = await r.json();
+    if (d && typeof d === "object") {
+      const dt = d.detail;
+      if (typeof dt === "string") return dt;
+      return dt ? JSON.stringify(dt) : r.statusText;
+    }
+    return JSON.stringify(d);
+  } catch { return `HTTP ${r.status} ${r.statusText || ""}`.trim(); }
+}
+
+/* ===== 状态持久化：刷新后恢复 analysis ===== */
+const store = {
+  save() { try { localStorage.setItem("iv_prep", JSON.stringify({ resumeId, analysisId })); } catch {} },
+  load() { try { return JSON.parse(localStorage.getItem("iv_prep") || "{}"); } catch { return {}; } },
+  clear() { try { localStorage.removeItem("iv_prep"); } catch {} }
+};
+
+/* ===== 基础数据 ===== */
+fetch("/api/kb/status").then(r => { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+  .then(d => $("kbInfo").textContent = `知识库：${d.chunks} 个片段`)
+  .catch(() => $("kbInfo").textContent = "知识库状态未知");
 
 $("resumeFile").addEventListener("change", async e => {
   const f = e.target.files[0];
@@ -128,54 +157,71 @@ $("resumeFile").addEventListener("change", async e => {
   const fd = new FormData(); fd.append("file", f);
   $("resumeInfo").classList.remove("hidden");
   $("resumeInfo").textContent = "上传解析中…";
-  const r = await fetch("/api/resumes", { method: "POST", body: fd });
-  const d = await r.json();
-  if (r.ok) { resumeId = d.id; $("resumeInfo").textContent = `✅ ${d.filename}（提取 ${d.chars} 字）`; }
-  else { $("resumeInfo").textContent = `❌ ${d.detail}`; resumeId = null; }
+  try {
+    const r = await fetch("/api/resumes", { method: "POST", body: fd });
+    const d = await r.json();
+    if (r.ok) { resumeId = d.id; $("resumeInfo").textContent = `✅ ${esc(d.filename)}（提取 ${d.chars} 字）`; store.save(); }
+    else { $("resumeInfo").textContent = `❌ ${esc(await apiErr(r))}`; resumeId = null; }
+  } catch (err) { $("resumeInfo").textContent = `❌ 网络错误：${err.message}`; resumeId = null; }
   refresh();
 });
 
 $("jdContent").addEventListener("input", refresh);
 function refresh() { $("btnRun").disabled = !(resumeId && $("jdContent").value.trim().length >= 30); }
 
+/* ===== 分析 ===== */
 $("btnRun").addEventListener("click", async () => {
   $("btnRun").disabled = true;
   $("events").textContent = "";
   $("resultCard").classList.add("hidden");
   $("planCard").classList.add("hidden");
-  const jdR = await fetch("/api/jds", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ title: $("jdTitle").value, company: $("jdCompany").value, content: $("jdContent").value })
-  });
-  const jd = await jdR.json();
-  const aR = await fetch("/api/analyses", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ jd_id: jd.id, resume_id: resumeId })
-  });
-  const a = await aR.json();
-  analysisId = a.id;
-  poll(a.id);
+  try {
+    const jdR = await fetch("/api/jds", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: $("jdTitle").value, company: $("jdCompany").value, content: $("jdContent").value })
+    });
+    if (!jdR.ok) { $("events").textContent = `❌ JD 创建失败：${await apiErr(jdR)}`; return; }
+    const jd = await jdR.json();
+    const aR = await fetch("/api/analyses", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jd_id: jd.id, resume_id: resumeId })
+    });
+    if (!aR.ok) { $("events").textContent = `❌ 分析创建失败：${await apiErr(aR)}`; return; }
+    const a = await aR.json();
+    analysisId = a.id;
+    store.save();
+    poll(a.id);
+  } catch (err) {
+    $("events").textContent = `❌ 网络错误：${err.message}`;
+  } finally { refresh(); }
 });
 
 async function poll(id) {
-  const d = await (await fetch(`/api/analyses/${id}`)).json();
-  $("events").innerHTML = d.events.map(e => `▸ ${e.message}`).join("<br>");
+  let r, d;
+  try { r = await fetch(`/api/analyses/${id}`); } catch (e) {
+    $("events").textContent = `❌ 网络错误：${e.message}`; return;
+  }
+  if (!r.ok) { $("events").textContent = `❌ 查询分析失败：${await apiErr(r)}`; refresh(); return; }
+  d = await r.json();
+  $("events").innerHTML = d.events.map(e => `▸ ${esc(e.message)}`).join("<br>");
   if (d.status === "running") { setTimeout(() => poll(id), 1200); return; }
-  if (d.status === "failed") { $("events").innerHTML += `<br>❌ 分析失败：${d.error}`; refresh(); return; }
+  if (d.status === "failed") { $("events").innerHTML += `<br>❌ 分析失败：${esc(d.error || "")}`; refresh(); return; }
   result = d.result;
   render(result);
   refresh();
   showQuestions();
 }
 
+const badge = p => `<span class="badge ${esc(p)}">${p === "high" ? "高频" : p === "mid" ? "中频" : "低频"}</span>`;
+
 function render(r) {
   $("posName").textContent = r.position || "未知岗位";
   const statusText = { covered: "✅ 已覆盖", partial: "⚠️ 需补强", gap: "❌ 盲区" };
-  $("topics").innerHTML = r.alignments.map(a => `
-    <div class="topic ${a.status}">
-      <div class="t-head">${a.topic}<span class="badge ${a.probability}">${a.probability === "high" ? "高频" : a.probability === "mid" ? "中频" : "低频"}</span></div>
-      <div class="t-meta">${statusText[a.status]}</div>
-      <div class="t-body">依据：${a.evidence}${a.suggestion ? `<br>建议：${a.suggestion}` : ""}</div>
+  $("topics").innerHTML = (r.alignments || []).map(a => `
+    <div class="topic ${esc(a.status)}">
+      <div class="t-head">${esc(a.topic)}${badge(a.probability)}</div>
+      <div class="t-meta">${statusText[a.status] || esc(a.status)}</div>
+      <div class="t-body">依据：${esc(a.evidence)}${a.suggestion ? `<br>建议：${esc(a.suggestion)}` : ""}</div>
     </div>`).join("");
   $("resultCard").classList.remove("hidden");
 }
@@ -183,40 +229,60 @@ function render(r) {
 /* ===== 出题 ===== */
 $("btnGen").addEventListener("click", async () => {
   $("btnGen").disabled = true;
-  const targets = result.alignments.filter(a => a.status !== "covered").map(a => a.topic);
-  if (!targets.length) { $("genProgress").textContent = "没有盲区/需补强考点 🎉"; $("btnGen").disabled = false; return; }
-  for (let i = 0; i < targets.length; i++) {
-    $("genProgress").textContent = `出题中 (${i + 1}/${targets.length})：${targets[i]}…`;
-    await fetch(`/api/analyses/${analysisId}/questions`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ topic: targets[i], count: 2 })
-    });
+  let failed = 0;
+  try {
+    const targets = (result.alignments || []).filter(a => a.status !== "covered").map(a => a.topic);
+    if (!targets.length) { $("genProgress").textContent = "没有盲区/需补强考点 🎉"; return; }
+    for (let i = 0; i < targets.length; i++) {
+      $("genProgress").textContent = `出题中 (${i + 1}/${targets.length})：${targets[i]}…`;
+      try {
+        const r = await fetch(`/api/analyses/${analysisId}/questions`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ topic: targets[i], count: 2 })
+        });
+        if (!r.ok) throw new Error(await apiErr(r));
+      } catch (e) {
+        failed += 1;  // 单个考点失败不中断整批
+        console.warn("考点出题失败:", targets[i], e);
+      }
+    }
+    $("genProgress").textContent = failed
+      ? `⚠️ 完成，${failed}/${targets.length} 个考点失败（可重试）`
+      : `✅ 已为 ${targets.length} 个考点生成题目`;
+  } finally {
+    $("btnGen").disabled = false;
+    if (analysisId) showQuestions();
   }
-  $("genProgress").textContent = `✅ 已为 ${targets.length} 个考点生成题目`;
-  $("btnGen").disabled = false;
-  showQuestions();
 });
 
 async function showQuestions() {
-  const qs = await (await fetch(`/api/analyses/${analysisId}/questions`)).json();
+  const r = await fetch(`/api/analyses/${analysisId}/questions`);
+  if (!r.ok) return;
+  const qs = await r.json();
   const byTopic = {};
   qs.forEach(q => (byTopic[q.topic] = byTopic[q.topic] || []).push(q));
-  $("topics").innerHTML = result.alignments.map(a => {
+  $("topics").innerHTML = (result.alignments || []).map(a => {
     const list = (byTopic[a.topic] || []).map(q => `
       <div class="qa">
-        <div class="q">${q.question}<span class="tag ${q.source === "rag" ? "rag" : ""}">${q.source === "rag" ? "RAG·知识库" : "AI生成"}</span></div>
-        <details><summary>参考答案</summary><div class="a">${q.reference_answer}</div></details>
+        <div class="q">${esc(q.question)}<span class="tag ${q.source === "rag" ? "rag" : ""}">${q.source === "rag" ? "RAG·知识库" : "AI生成"}</span></div>
+        <details><summary>参考答案</summary><div class="a">${esc(q.reference_answer)}</div></details>
       </div>`).join("");
-    const meta = { covered: "✅", partial: "⚠️", gap: "❌" }[a.status];
+    const meta = { covered: "✅", partial: "⚠️", gap: "❌" }[a.status] || "";
     return `
-      <div class="topic ${a.status}">
-        <div class="t-head">${a.topic}<span class="badge ${a.probability}">${a.probability === "high" ? "高频" : a.probability === "mid" ? "中频" : "低频"}</span></div>
-        <div class="t-meta">${meta} ${a.evidence}</div>
+      <div class="topic ${esc(a.status)}">
+        <div class="t-head">${esc(a.topic)}${badge(a.probability)}</div>
+        <div class="t-meta">${meta} ${esc(a.evidence)}</div>
         ${list}
-        <div><button class="btn-sm" onclick="startInterview('${a.topic.replace(/'/g, "\\'")}')">🎤 模拟面试</button></div>
+        <div><button class="btn-sm iv-start" data-topic="${esc(a.topic)}">🎤 模拟面试</button></div>
       </div>`;
   }).join("");
 }
+
+// 考点卡内「模拟面试」按钮：事件委托，替代脆弱的内联 onclick
+$("topics").addEventListener("click", e => {
+  const btn = e.target.closest(".iv-start");
+  if (btn) startInterview(btn.dataset.topic);
+});
 
 /* ===== 学习计划 ===== */
 $("btnPlan").addEventListener("click", () => { $("planCard").classList.remove("hidden"); $("planCard").scrollIntoView({behavior:"smooth"}); makePlan(); });
@@ -227,41 +293,47 @@ async function makePlan() {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ analysis_id: analysisId, days: parseInt($("planDays").value) || 7 })
   });
+  if (!r.ok) { $("planList").textContent = await apiErr(r); return; }
   const d = await r.json();
-  if (!r.ok) { $("planList").textContent = d.detail; return; }
   $("planList").textContent = `已排 ${d.created} 题 / ${d.days} 天`;
-  const plan = await (await fetch(`/api/analyses/${analysisId}/plan`)).json();
+  const pr = await fetch(`/api/analyses/${analysisId}/plan`);
+  if (!pr.ok) { $("planList").textContent = await apiErr(pr); return; }
+  const plan = await pr.json();
   $("planList").innerHTML = plan.map(day => `
     <div class="daybox">
-      <div class="d-head">Day ${day.day + 1} · ${day.date}</div>
+      <div class="d-head">Day ${day.day + 1} · ${esc(day.date)}</div>
       ${day.tasks.map(t => `
         <div class="task ${t.done ? "done" : ""}">
-          <input type="checkbox" ${t.done ? "checked" : ""} onchange="toggleTask(${t.task_id})">
-          <div class="t-text"><b>[${t.topic}]</b> ${t.question}</div>
+          <input type="checkbox" data-task-id="${t.task_id}" ${t.done ? "checked" : ""}>
+          <div class="t-text"><b>[${esc(t.topic)}]</b> ${esc(t.question)}</div>
         </div>`).join("")}
     </div>`).join("");
 }
 
-window.toggleTask = async function (id) {
-  await fetch(`/api/tasks/${id}/toggle`, { method: "POST" });
-  makePlan();
-};
+// 打卡：只更新该行样式，不整页重建（避免连点互相覆盖）
+$("planList").addEventListener("change", async e => {
+  const cb = e.target.closest('input[data-task-id]');
+  if (!cb) return;
+  const r = await fetch(`/api/tasks/${cb.dataset.taskId}/toggle`, { method: "POST" });
+  if (!r.ok) { cb.checked = !cb.checked; alert(await apiErr(r)); return; }
+  cb.closest(".task").classList.toggle("done", cb.checked);
+});
 
 $("btnExport").addEventListener("click", () => {
   window.open(`/api/analyses/${analysisId}/export`, "_blank");
 });
 
-$("btnReset").addEventListener("click", () => location.reload());
+$("btnReset").addEventListener("click", () => { store.clear(); location.reload(); });
 
 /* ===== 模拟面试 ===== */
-let iv = null; // {id, finished, transcript, gradings, report, topic}
+let ivSending = false;
 
 async function startInterview(topic) {
   const r = await fetch(`/api/analyses/${analysisId}/interviews`, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ topic, max_rounds: 3 })
   });
-  if (!r.ok) { const d = await r.json(); alert(d.detail || "发起面试失败"); return; }
+  if (!r.ok) { alert(`发起面试失败：${await apiErr(r)}`); return; }
   iv = await r.json(); iv.topic = topic;
   ivPanel();
   showChat();
@@ -283,13 +355,15 @@ function ivPanel() {
         <input id="ivInput" placeholder="输入你的回答，回车发送…">
         <button id="ivSend">发送</button>
       </div>`;
-    const topics = document.getElementById("resultCard");
-    topics.appendChild(panel);
+    document.getElementById("resultCard").appendChild(panel);
     document.getElementById("ivEnd").addEventListener("click", forceEnd);
     document.getElementById("ivSend").addEventListener("click", () => sendAnswer(document.getElementById("ivInput").value));
     document.getElementById("ivInput").addEventListener("keydown", e => { if (e.key === "Enter") sendAnswer(e.target.value); });
   }
   document.getElementById("ivTopic").textContent = iv.topic;
+  const endBtn = document.getElementById("ivEnd");
+  endBtn.disabled = false;
+  document.getElementById("ivReport").innerHTML = "";
   document.getElementById("ivPanel").scrollIntoView({ behavior: "smooth" });
 }
 
@@ -297,13 +371,12 @@ function showChat() {
   const chat = document.getElementById("ivChat");
   const who = { interviewer: "🧑‍💼 面试官", user: "🙋 你" };
   chat.innerHTML = (iv.transcript || []).map(m =>
-    `<div class="msg ${m.role}"><div class="who">${who[m.role]}</div><div class="bubble">${m.content}</div></div>`).join("");
-  // 逐轮评分显示在对应回答旁（简化：统一列在消息后）
+    `<div class="msg ${esc(m.role)}"><div class="who">${who[m.role] || ""}</div><div class="bubble">${esc(m.content)}</div></div>`).join("");
   (iv.gradings || []).forEach((g, i) => {
     const line = document.createElement("div");
     line.className = "grade-line";
     const fb = typeof g.feedback === "string" ? g.feedback : (g.feedback ? JSON.stringify(g.feedback) : "");
-    line.innerHTML = `第 ${i + 1} 轮评分：<b>${g.grade ?? "-"}/10</b> · ${fb}`;
+    line.textContent = `第 ${i + 1} 轮评分：${g.grade ?? "-"}/10 · ${fb}`;
     chat.appendChild(line);
   });
   if (!iv.finished) {
@@ -316,56 +389,53 @@ function showChat() {
   chat.scrollTop = chat.scrollHeight;
 }
 
-async function apiErr(r) {
-  // 把任意非 2xx 响应转成可读的错误文本（detail 可能是字符串/数组/对象/HTML）
+async function submitAnswer(payload, btn) {
+  if (ivSending || !iv || iv.finished) return;  // 防双发：interrupt 的 resume 只能有一个
+  ivSending = true;
+  if (btn) btn.disabled = true;
   try {
-    const d = await r.json();
-    if (d && typeof d === "object") {
-      const dt = d.detail;
-      if (typeof dt === "string") return dt;
-      return dt ? JSON.stringify(dt) : r.statusText;
-    }
-    return JSON.stringify(d);
-  } catch { return `HTTP ${r.status} ${r.statusText || ""}`.trim(); }
+    const r = await fetch(`/api/interviews/${iv.id}/answer`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    if (!r.ok) { alert(`操作失败：${await apiErr(r)}`); return; }
+    iv = await r.json();
+    showChat();
+    if (iv.finished) renderReport(iv);
+  } catch (e) { alert(`网络错误：${e.message}`); }
+  finally {
+    ivSending = false;
+    const send = document.getElementById("ivSend");
+    const inp = document.getElementById("ivInput");
+    if (send) send.disabled = false;
+    if (inp && !iv.finished) inp.focus();
+  }
 }
 
-async function sendAnswer(text) {
+function sendAnswer(text) {
   text = (text || "").trim();
   if (!text || !iv || iv.finished) return;
-  const r = await fetch(`/api/interviews/${iv.id}/answer`, {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ answer: text })
-  });
-  if (!r.ok) { alert(await apiErr(r)); return; }
-  iv = await r.json();
-  showChat();
-  if (iv.finished) renderReport(iv);
+  const btn = document.getElementById("ivSend");
+  btn.disabled = true;
+  submitAnswer({ answer: text }, btn);
 }
 
-async function forceEnd() {
+function forceEnd() {
   if (!iv || iv.finished) return;
   if (!confirm("提前结束并生成评分报告？")) return;
-  const r = await fetch(`/api/interviews/${iv.id}/answer`, {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ answer: "__FORCE_END__" })
-  });
-  if (!r.ok) { alert(await apiErr(r)); return; }
-  iv = await r.json();
-  showChat();
-  if (iv.finished) renderReport(iv);
+  const btn = document.getElementById("ivEnd");
+  btn.disabled = true;
+  submitAnswer({ answer: "（候选人提前结束面试）", force_end: true }, btn);
 }
-
-const asList = v => Array.isArray(v) ? v : (typeof v === "string" ? [v] : []);
-const asText = v => typeof v === "string" ? v : (v ? JSON.stringify(v) : "—");
 
 function renderReport(iv) {
   const rep = iv.report || {};
   const box = document.getElementById("ivReport");
-  const ul = items => { const arr = asList(items); return arr.length ? arr.map(i => `<li>${asText(i)}</li>`).join("") : "<li>—</li>"; };
+  const ul = items => { const arr = asList(items); return arr.length ? arr.map(i => `<li>${escText(i)}</li>`).join("") : "<li>—</li>"; };
   box.innerHTML = `
     <div class="report-box">
-      <div>综合评分：<span class="score">${asText(rep.overall_score) === "—" ? "-" : asText(rep.overall_score)}</span>/100</div>
-      <h4>整体评价</h4><div>${asText(rep.summary)}</div>
+      <div>综合评分：<span class="score">${escText(rep.overall_score) === "—" ? "-" : escText(rep.overall_score)}</span>/100</div>
+      <h4>整体评价</h4><div>${escText(rep.summary)}</div>
       <h4>💪 亮点</h4><ul>${ul(rep.highlights)}</ul>
       <h4>✅ 做得好的</h4><ul>${ul(rep.strengths)}</ul>
       <h4>⚠️ 待改进</h4><ul>${ul(rep.weaknesses)}</ul>
@@ -374,6 +444,17 @@ function renderReport(iv) {
   const endBtn = document.getElementById("ivEnd");
   if (endBtn) endBtn.disabled = true;
 }
-</script>
+
+/* ===== 启动恢复：上次未完成/已完成的分析自动挂回 ===== */
+(function restore() {
+  const s = store.load();
+  if (s.analysisId) {
+    analysisId = s.analysisId;
+    resumeId = s.resumeId || null;
+    $("events").textContent = "正在恢复上次的分析…";
+    poll(s.analysisId);
+  }
+})();
+
 </body>
 </html>

@@ -3,6 +3,7 @@ from datetime import date, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ..agents.question_graph import generate_for_topic
@@ -14,19 +15,33 @@ router = APIRouter(prefix="/api", tags=["study"])
 STATUS_TEXT = {"covered": "✅ 已覆盖", "partial": "⚠️ 需补强", "gap": "❌ 盲区"}
 
 
+class GenQuestionsBody(BaseModel):
+    topic: str = Field(min_length=1)
+    count: int = Field(default=2, ge=1, le=5)
+
+
+class CreatePlanBody(BaseModel):
+    analysis_id: int
+    days: int = Field(default=14, ge=1, le=60)
+
+
 @router.post("/analyses/{analysis_id}/questions")
-def gen_questions(analysis_id: int, body: dict, session: Session = Depends(get_session)):
+def gen_questions(analysis_id: int, body: GenQuestionsBody, session: Session = Depends(get_session)):
     """对单个考点出题（前端逐考点调用，串行出进度）。默认针对盲区/需补强考点。"""
     analysis = session.get(Analysis, analysis_id)
     if not analysis or not analysis.result:
         raise HTTPException(404, "分析不存在或未完成")
-    topic = (body.get("topic") or "").strip()
-    count = min(int(body.get("count", 2)), 5)
+    topic = body.topic.strip()
     alignments = analysis.result.get("alignments", [])
     if topic and topic not in {a["topic"] for a in alignments}:
         raise HTTPException(400, f"考点不在分析结果中: {topic}")
 
-    out = generate_for_topic(topic, count)
+    try:
+        out = generate_for_topic(topic, body.count)
+    except Exception as e:
+        logger.exception("考点出题失败 analysis=%s topic=%s", analysis_id, topic)
+        raise HTTPException(502, f"出题失败，请稍后重试：{e}") from e
+
     created = []
     for q in out["questions"]:
         obj = Question(analysis_id=analysis_id, topic=topic, question=q["question"],
@@ -51,18 +66,17 @@ def list_questions(analysis_id: int, session: Session = Depends(get_session)):
 
 
 @router.post("/plan")
-def create_plan(body: dict, session: Session = Depends(get_session)):
+def create_plan(body: CreatePlanBody, session: Session = Depends(get_session)):
     """按盲区优先、高频优先排序题目，均分到 days 天，生成每日打卡任务。"""
-    analysis_id = body.get("analysis_id")
-    days = max(1, min(int(body.get("days", 14)), 60))
-    analysis = session.get(Analysis, analysis_id)
+    analysis = session.get(Analysis, body.analysis_id)
     if not analysis or not analysis.result:
         raise HTTPException(404, "分析不存在或未完成")
 
-    session.query(StudyTask).filter_by(analysis_id=analysis_id).delete()
+    session.query(StudyTask).filter_by(analysis_id=body.analysis_id).delete()
 
     alignments = {a["topic"]: a for a in analysis.result.get("alignments", [])}
-    questions = session.query(Question).filter_by(analysis_id=analysis_id).all()
+    questions = (session.query(Question).filter_by(analysis_id=body.analysis_id)
+                 .order_by(Question.id).all())
 
     def _priority(q: Question):
         a = alignments.get(q.topic, {})
@@ -73,12 +87,12 @@ def create_plan(body: dict, session: Session = Depends(get_session)):
     ordered = sorted(questions, key=_priority)
     if not ordered:
         raise HTTPException(400, "该分析还没有题目，请先生成题目")
-    per_day = -(-len(ordered) // days)  # ceil
+    per_day = -(-len(ordered) // body.days)  # ceil
     today = date.today()
     tasks = []
     for i, q in enumerate(ordered):
         day_index = i // per_day
-        t = StudyTask(analysis_id=analysis_id, question_id=q.id, topic=q.topic,
+        t = StudyTask(analysis_id=body.analysis_id, question_id=q.id, topic=q.topic,
                       day_index=day_index,
                       scheduled_date=(today + timedelta(days=day_index)).isoformat())
         session.add(t)

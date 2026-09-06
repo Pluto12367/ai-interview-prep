@@ -95,19 +95,19 @@ INTERVIEW_JUDGE_SYSTEM = """你是资深技术面试官。任务标记: intervie
 - feedback：一句话点出回答的优点或缺口，60 字内，口语化
 - decision：回答已较完整或追问空间已尽则 finish，否则 continue（继续追问）
 
-输出 JSON：{{"grade": 1-10整数, "feedback": "简短点评", "decision": "continue|finish"}}
+输出 JSON：{"grade": 1-10整数, "feedback": "简短点评", "decision": "continue|finish"}
 只输出 JSON。"""
 
 INTERVIEW_SCORE_SYSTEM = """你是资深技术面试官，模拟面试已结束，请给出最终结构化评估报告。任务标记: interview_score
 输入：面试全程逐轮记录（问题、候选人回答、逐轮评分与点评）。
 
 输出 JSON：
-{{
+{
  "overall_score": 0-100整数,
  "summary": "150-250字整体评价，覆盖知识深度、表达清晰度、与目标岗位契合度",
  "strengths": ["2-4条优点"],
  "weaknesses": ["2-4条不足"],
  "suggestions": ["2-4条具体改进建议，结合该考点给出可执行的练习方向"],
  "highlights": ["面试中表现最好的1-2处（引用候选人原话要点）"]
-}}
+}
 只输出 JSON。"""

@@ -32,7 +32,13 @@ logger = logging.getLogger(__name__)
 def _append_transcript(left: list[dict], right: list[dict]) -> list[dict]:
     return (left or []) + (right or [])
 
-FORCE_END = "__FORCE_END__"  # 候选人主动结束时的哨兵值
+# 提前结束哨兵：dict 类型（用户答案永远是字符串，不可能与之相等），
+# 且可被 checkpointer 的 msgpack 序列化（不能用普通 object）
+FORCE_END = {"__iv_force_end__": True}
+
+
+def is_force_end(v) -> bool:
+    return isinstance(v, dict) and v.get("__iv_force_end__") is True
 CONTEXT_WINDOW = 6  # 喂给 LLM 的最近对话条数
 
 
@@ -58,9 +64,9 @@ class ScoreState(TypedDict):
     report: dict | None
 
 
-def _chat_json(system: str, user: str) -> dict:
+def _chat_json(system: str, user: str, task: str) -> dict:
     try:
-        return get_llm().chat_json(system, user)
+        return get_llm().chat_json(system, user, task=task)
     except LLMError as e:
         raise RuntimeError(str(e)) from e
 
@@ -88,11 +94,9 @@ def _rounds_left(state: InterviewState) -> int:
 
 
 def _route_after_judge(state: InterviewState) -> str:
-    """judge 之后：候选人结束、judge 判 finish、或已无追问轮次 => 收尾评分；
+    """judge 之后：judge 判 finish（含显式结束哨兵）、或已无追问轮次 => 收尾评分；
     否则继续追问（回 ask）。resume 后 pause→judge→这里，每轮只经过一次。"""
-    if (state.get("decision") == "finish"
-            or state.get("last_answer") == FORCE_END
-            or _rounds_left(state) <= 0):
+    if state.get("decision") == "finish" or _rounds_left(state) <= 0:
         return "score"
     return "ask"
 
@@ -130,7 +134,7 @@ def ask_node(state: InterviewState) -> dict:
         context.append("对话记录(JSON)：\n" +
                        json.dumps(_recent(transcript), ensure_ascii=False))
     result = _chat_json(prompts.INTERVIEW_ASK_SYSTEM.format(topic=topic),
-                        "\n\n".join(context))
+                        "\n\n".join(context), task="interviewer_ask")
     question = (result.get("question") or "").strip() or f"请谈谈你对 {topic} 的理解。"
     new_transcript = list(transcript) + [{"role": "interviewer", "content": question}]
     return {"transcript": new_transcript, "question": question, "phase": "awaiting"}
@@ -138,8 +142,10 @@ def ask_node(state: InterviewState) -> dict:
 
 def pause_node(state: InterviewState) -> dict:
     """人工介入点：抛出问题后在此挂起，直到候选人作答（Command(resume=...))。
-    resume 返回候选人的回答，追加到 transcript（role=user）后交给 judge。"""
+    resume 返回候选人的回答（或 FORCE_END 哨兵），追加到 transcript 后交给 judge。"""
     answer = interrupt(value=None)
+    if is_force_end(answer):
+        return {"last_answer": answer, "transcript": [], "phase": "judging"}
     answer = (answer or "").strip()
     transcript = list(state.get("transcript") or [])
     if answer:
@@ -150,7 +156,7 @@ def pause_node(state: InterviewState) -> dict:
 def judge_node(state: InterviewState) -> dict:
     """即时评估上一条回答：打分 + 点评 + 决定继续追问还是收尾。"""
     answer = state.get("last_answer", "")
-    if not answer or answer == FORCE_END:
+    if not answer or is_force_end(answer):
         return {"decision": "finish"}
     topic = state["topic"]
     transcript = state.get("transcript") or []
@@ -162,7 +168,7 @@ def judge_node(state: InterviewState) -> dict:
         f"考点：{topic}\n问题：{question}\n候选人回答：{answer}\n\n"
         f"可参考要点：\n{reference}"
     )
-    result = _chat_json(prompts.INTERVIEW_JUDGE_SYSTEM, user)
+    result = _chat_json(prompts.INTERVIEW_JUDGE_SYSTEM, user, task="interviewer_judge")
     try:
         grade = max(1, min(10, int(result.get("grade", 6))))
     except (TypeError, ValueError):
@@ -182,7 +188,7 @@ def score_node(state: ScoreState) -> dict:
         "transcript": state.get("transcript") or [],
         "gradings": state.get("gradings") or [],
     }, ensure_ascii=False)
-    report = _chat_json(prompts.INTERVIEW_SCORE_SYSTEM, user)
+    report = _chat_json(prompts.INTERVIEW_SCORE_SYSTEM, user, task="interview_score")
     return {"report": report or {}, "phase": "done"}
 
 
@@ -255,9 +261,10 @@ def start_interview(iv_id: int, ctx: dict) -> dict:
     return result
 
 
-def answer_interview(iv_id: int, content: str) -> dict:
-    """提交候选人作答，推进状态机到下一个问题或结束评分。"""
-    result = _values(get_graph().invoke(Command(resume=content), _thread_config(iv_id)))
+def answer_interview(iv_id: int, content: str, force_end: bool = False) -> dict:
+    """提交候选人作答，推进状态机到下一个问题或结束评分。force_end=True 提前收尾。"""
+    resume_val = FORCE_END if force_end else content
+    result = _values(get_graph().invoke(Command(resume=resume_val), _thread_config(iv_id)))
     return result
 
 

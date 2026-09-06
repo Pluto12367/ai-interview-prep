@@ -9,6 +9,7 @@ import hashlib
 import logging
 import math
 import re
+from functools import lru_cache
 from pathlib import Path
 
 import chromadb
@@ -42,8 +43,11 @@ class Embedder:
         if self._settings.embedding_provider == "glm":
             from openai import OpenAI
 
-            client = OpenAI(api_key=self._settings.glm_api_key,
-                            base_url=self._settings.glm_base_url)
+            from ..llm.client import LLMError, _openai_client
+
+            if not self._settings.glm_api_key:
+                raise LLMError("GLM_API_KEY 未配置，embedding 无法调用")
+            client = _openai_client(self._settings.glm_api_key, self._settings.glm_base_url)
             resp = client.embeddings.create(
                 model=self._settings.glm_embedding_model, input=texts)
             return [item.embedding for item in resp.data]
@@ -92,5 +96,6 @@ class KBStore:
         return self._col.count()
 
 
+@lru_cache
 def get_kb() -> KBStore:
     return KBStore()

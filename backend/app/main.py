@@ -12,10 +12,15 @@ from .routers import interview, prep, study
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 get_engine()  # 启动时建表
+stale = prep.cleanup_stale_running()
+if stale:
+    logging.warning("已把 %d 个服务重启遗留的 running 分析标记为 failed", stale)
 
 app = FastAPI(title="AI 面试小助手", version="0.1.0")
 app.add_middleware(
-    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
+    CORSMiddleware,
+    allow_origins=["http://127.0.0.1:8000", "http://localhost:8000"],
+    allow_methods=["*"], allow_headers=["*"],
 )
 app.include_router(prep.router)
 app.include_router(study.router)

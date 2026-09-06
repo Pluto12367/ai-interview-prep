@@ -14,7 +14,6 @@ from . import prompts
 
 logger = logging.getLogger(__name__)
 
-STATUSES: dict[str, str] = {"covered": "✅ 已覆盖", "partial": "⚠️ 需补强", "gap": "❌ 盲区"}
 PROBABILITY_ORDER: dict[str, int] = {"high": 0, "mid": 1, "low": 2}
 
 
@@ -32,16 +31,16 @@ def _emit(state: PrepState, node: str, message: str) -> None:
     state["events"].append({"node": node, "message": message})
 
 
-def _ask_json(system: str, user: str) -> dict:
+def _ask_json(system: str, user: str, task: str) -> dict:
     try:
-        return get_llm().chat_json(system, user)
+        return get_llm().chat_json(system, user, task=task)
     except LLMError as e:
         raise RuntimeError(str(e)) from e
 
 
 def parse_jd_node(state: PrepState) -> dict:
     _emit(state, "parse_jd", "正在解析 JD，提取技能要求与隐含信号…")
-    parsed = _ask_json(prompts.JD_PARSE_SYSTEM, state["jd_text"])
+    parsed = _ask_json(prompts.JD_PARSE_SYSTEM, state["jd_text"], task="jd_parse")
     _emit(state, "parse_jd", f"JD 解析完成：{parsed.get('position', '未知岗位')}，"
           f"硬技能 {len(parsed.get('hard_skills', []))} 项")
     return {"jd_parsed": parsed}
@@ -50,7 +49,7 @@ def parse_jd_node(state: PrepState) -> dict:
 def decompose_topics_node(state: PrepState) -> dict:
     _emit(state, "decompose_topics", "正在把技能要求拆解为可练习的考点清单…")
     user = f"JD 解析结果：\n{state['jd_parsed']}"
-    result = _ask_json(prompts.TOPIC_DECOMPOSE_SYSTEM, user)
+    result = _ask_json(prompts.TOPIC_DECOMPOSE_SYSTEM, user, task="topic_decompose")
     topics = result.get("topics", [])
     topics.sort(key=lambda t: PROBABILITY_ORDER.get(t.get("probability", "low"), 2))
     _emit(state, "decompose_topics", f"拆解出 {len(topics)} 个考点")
@@ -61,7 +60,7 @@ def align_resume_node(state: PrepState) -> dict:
     _emit(state, "align_resume", "正在对照简历，标记每个考点的掌握状态…")
     topic_list = "\n".join(f"- {t['topic']}" for t in state["topics"])
     user = f"考点清单：\n{topic_list}\n\n候选人简历：\n{state['resume_text'][:6000]}"
-    result = _ask_json(prompts.RESUME_ALIGN_SYSTEM, user)
+    result = _ask_json(prompts.RESUME_ALIGN_SYSTEM, user, task="resume_align")
     alignments = result.get("alignments", [])
 
     prob_by_topic = {t["topic"]: t.get("probability", "low") for t in state["topics"]}

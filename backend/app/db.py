@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, ForeignKey, String, Text, create_engine, func
+from sqlalchemy import JSON, DateTime, ForeignKey, String, Text, create_engine, event, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 
 from .config import get_settings
@@ -35,8 +35,8 @@ class Analysis(Base):
     __tablename__ = "analyses"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    jd_id: Mapped[int] = mapped_column(ForeignKey("jds.id"))
-    resume_id: Mapped[int] = mapped_column(ForeignKey("resumes.id"))
+    jd_id: Mapped[int] = mapped_column(ForeignKey("jds.id"), index=True)
+    resume_id: Mapped[int] = mapped_column(ForeignKey("resumes.id"), index=True)
     status: Mapped[str] = mapped_column(String(32), default="pending")  # pending/running/done/failed
     result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -52,7 +52,7 @@ class Question(Base):
     __tablename__ = "questions"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    analysis_id: Mapped[int] = mapped_column(ForeignKey("analyses.id"))
+    analysis_id: Mapped[int] = mapped_column(ForeignKey("analyses.id"), index=True)
     topic: Mapped[str] = mapped_column(String(255))
     question: Mapped[str] = mapped_column(Text)
     reference_answer: Mapped[str] = mapped_column(Text, default="")
@@ -103,15 +103,29 @@ def get_engine():
     if _engine is None:
         settings = get_settings()
         _engine = create_engine(settings.database_url, connect_args={"check_same_thread": False})
+
+        def _enable_fk(dbapi_conn, _):
+            # SQLite 默认不执行外键约束，显式打开
+            dbapi_conn.execute("PRAGMA foreign_keys=ON")
+
+        event.listen(_engine, "connect", _enable_fk)
+
         _SessionLocal = sessionmaker(bind=_engine, autoflush=False, expire_on_commit=False)
         Base.metadata.create_all(_engine)
     return _engine
 
 
 def get_session():
+    """FastAPI 依赖注入用：请求级会话，用完自动关闭。"""
     get_engine()
     session = _SessionLocal()
     try:
         yield session
     finally:
         session.close()
+
+
+def make_session():
+    """后台线程等脱离请求生命周期场景用的独立会话。"""
+    get_engine()
+    return _SessionLocal()
