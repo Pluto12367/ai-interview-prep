@@ -167,6 +167,14 @@ class FakeClient:
             "highlights": ["对检索链路的整体理解到位"],
         }
 
+    def _fake_eval_prep_judge(self, user: str) -> dict:
+        return {"scores": {"relevance": 6, "granularity": 6, "evidence": 6},
+                "issues": ["fake judge：固定分数，仅用于链路冒烟"]}
+
+    def _fake_eval_question_judge(self, user: str) -> dict:
+        return {"scores": {"on_topic": 6, "answer_quality": 6},
+                "issues": ["fake judge：固定分数，仅用于链路冒烟"]}
+
 
 def _build_client(provider: str, settings: Settings):
     if provider == "deepseek":

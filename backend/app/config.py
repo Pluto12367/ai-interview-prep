@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     llm_provider: str = "deepseek"
     llm_fallback_provider: str = "fake"
     fake_llm: bool = False
+    # 评测 judge 专用模型（留空 = 与 llm_provider 相同；建议错开防自我偏好）
+    eval_judge_provider: str = ""
 
     deepseek_api_key: str = ""
     deepseek_base_url: str = "https://api.deepseek.com"

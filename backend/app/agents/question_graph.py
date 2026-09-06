@@ -55,10 +55,13 @@ def generate_node(state: QuestionState) -> dict:
 
 
 def sink_node(state: QuestionState) -> dict:
-    # 未命中知识库而自由生成的题目回沉，知识库越用越全
+    # 未命中知识库而自由生成的题目回沉，知识库越用越全；回沉失败不影响出题
     if not state["used_rag"]:
         for q in state["questions"]:
-            sink_qa(state["topic"], q["question"], q["reference_answer"])
+            try:
+                sink_qa(state["topic"], q["question"], q["reference_answer"])
+            except Exception as e:  # noqa: BLE001
+                logger.warning("题目回沉知识库失败（忽略）: %s", e)
     return {}
 
 

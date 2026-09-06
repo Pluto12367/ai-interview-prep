@@ -100,12 +100,15 @@ backend/
       prompts.py         # 全部 Prompt（带任务标记，fake 模式依赖）
       prep_graph.py      # 备考子图：JD解析→考点拆解→简历对齐
       question_graph.py  # 出题子图：检索→双路径生成→回沉
-    routers/             # prep / study 两组 REST API
+    routers/             # prep / study / interview 三组 REST API
+    eval/                # 评测：schemas / runner（规则断言）/ judge（LLM-as-judge）/ report
     services/pdf_parser.py
     static/index.html    # 前端页面
 knowledge/               # 种子知识笔记（RAG/Agent/Prompt/评测）
 samples/                 # 示例简历 PDF + 示例 JD
-scripts/                 # 示例简历生成脚本
+scripts/                 # smoke_test.py 冒烟 / run_eval.py 评测 / 示例简历生成
+tests/eval_cases/        # 评测集（JSONL，含边界与回归用例）
+eval_reports/            # 评测报告输出（保留真实样例）
 ```
 
 ## 📚 知识库冷启动
@@ -139,14 +142,45 @@ cd backend && ..\.venv\Scripts\python -m app.kb.ingest ../knowledge
 | GET | /api/analyses/{id}/export | 导出 Markdown 复习册 |
 | GET | /api/kb/status | 知识库片段数 |
 
+## 🧪 评测闭环（规则断言 + LLM-as-judge）
+
+改 Prompt 不能靠肉眼。项目自带评测集与回归脚本：
+
+- **规则断言**（确定性、零成本）：考点数量区间、必备关键词覆盖（如 Agent JD 必须拆出 RAG 相关考点）、对齐 status 合法性、题目/答案非空、RAG 命中与期望路径一致性
+- **LLM-as-judge**（主观维度）：考点相关性 / 粒度可练习性 / 对齐依据真实性 / 题目紧扣度 / 答案可背诵性，按 rubric 打 1-10 分；judge 模型可与被评模型错开（`EVAL_JUDGE_PROVIDER`）防自我偏好
+- 评测集见 `tests/eval_cases/*.jsonl`，含边界用例（超短 JD、英文 JD）与回归用例（「弱相关片段导致缝合题」的真实 bug 已固化为 q-006）
+
+```bash
+# fake 冒烟（零成本，验链路）
+# 真实评测（GLM 链路 + GLM judge，10 条 prep ≈ 40 次调用，免费额度内）
+EVAL_JUDGE_PROVIDER=glm .venv/Scripts/python scripts/run_eval.py --suite prep --limit 10
+```
+
+报告输出到 `eval_reports/`（仓库内保留一份真实样例）。样例报告曾直接暴露真实问题：
+embedding 余额耗尽 → 4 条 `expect_rag=true` 用例规则失败，精准定位到「知识库检索不可用」而非出题质量。
+
+## 🧯 冒烟测试
+
+fake 模式全链路冒烟（15 项断言，零 API 成本）：
+
+```bash
+cd backend
+LLM_PROVIDER=fake LLM_FALLBACK_PROVIDER=fake EMBEDDING_PROVIDER=fake \
+CHROMA_DIR=./data/chroma_fake RAG_HIT_THRESHOLD=0.08 \
+DATABASE_URL="sqlite:///绝对路径/data/smoke.db" \
+../.venv/Scripts/python -m uvicorn app.main:app --port 8001
+# 另开终端
+.venv/Scripts/python scripts/smoke_test.py
+```
+
 ## 🗺 Roadmap
 
 - [x] JD 考点拆解与简历三色对齐
 - [x] RAG 双路径出题 + 生成题回沉
 - [x] 学习计划打卡 / Markdown 复习册导出
 - [x] 模拟面试官：LangGraph 循环状态机 + interrupt 多轮追问 + 结构化评分报告
+- [x] 评测闭环：规则断言 + LLM-as-judge 回归（judge/被评模型可错开）
 - [ ] 面试复盘诊断：真实面试问答 → 薄弱点定位 → 定向补练
-- [ ] 评测集与 Prompt 回归（LLM-as-judge）
 - [ ] SSE 流式输出
 
 ## 📄 License

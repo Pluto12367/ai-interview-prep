@@ -1,0 +1,8 @@
+{"id": "q-001", "name": "RAG chunk策略-知识库内", "topic": "RAG 的 chunk 切分策略选择", "count": 2, "expect": {"has_answer": true, "min_question_length": 10, "expect_rag": true}}
+{"id": "q-002", "name": "检索评估指标-知识库内", "topic": "RAG 检索效果评估（recall@k / MRR / 忠实度）", "count": 2, "expect": {"has_answer": true, "min_question_length": 10, "expect_rag": true}}
+{"id": "q-003", "name": "LangGraph状态机-知识库内", "topic": "LangGraph 状态图与多 Agent 编排", "count": 2, "expect": {"has_answer": true, "min_question_length": 10, "expect_rag": true}}
+{"id": "q-004", "name": "Function Calling-知识库内", "topic": "Function Calling 与结构化输出", "count": 2, "expect": {"has_answer": true, "min_question_length": 10, "expect_rag": true}}
+{"id": "q-005", "name": "K8s调度-知识库外", "topic": "Kubernetes 集群调度原理", "count": 2, "expect": {"has_answer": true, "min_question_length": 10, "expect_rag": false}}
+{"id": "q-006", "name": "缝合题回归-知识库外软技能", "topic": "技术文档的编写规范和沟通表达技巧", "count": 2, "expect": {"has_answer": true, "min_question_length": 10, "expect_rag": false}}
+{"id": "q-007", "name": "注意力机制-知识库外", "topic": "Transformer 注意力机制的原理与复杂度", "count": 2, "expect": {"has_answer": true, "min_question_length": 10, "expect_rag": false}}
+{"id": "q-008", "name": "MySQL索引-知识库外", "topic": "MySQL 索引优化与执行计划分析", "count": 2, "expect": {"has_answer": true, "min_question_length": 10, "expect_rag": false}}
