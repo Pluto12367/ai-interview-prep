@@ -189,6 +189,8 @@ embedding 余额耗尽 → 4 条 `expect_rag=true` 用例规则失败，精准�
 - [x] 模拟面试官：LangGraph 循环状态机 + interrupt 多轮追问 + 结构化评分报告
 - [x] 评测闭环：规则断言 + LLM-as-judge 回归（judge/被评模型可错开）
 - [x] pytest 测试套件 + GitHub Actions CI（fake 模式，零成本）
+- [x] 历史备考记录载入 / 面试记录回看与续答
+- [ ] Docker 一键部署
 - [ ] 面试复盘诊断：真实面试问答 → 薄弱点定位 → 定向补练
 - [ ] SSE 流式输出
 

@@ -63,12 +63,24 @@
   .chat-input-row input { flex: 1; padding: 9px; border: 1px solid #dfe6e9; border-radius: 6px; font-size: 14px; }
   .chat-input-row button { margin-top: 0; padding: 9px 18px; }
   .btn-sm { padding: 5px 12px; font-size: 12px; margin-top: 0; margin-left: 8px; }
+  /* 历史记录列表 */
+  .hist-row { display: flex; gap: 8px; align-items: center; padding: 8px 2px; border-bottom: 1px solid #f1f2f6; font-size: 13px; }
+  .hist-row:last-child { border-bottom: none; }
+  .hist-row .h-main { flex: 1; min-width: 0; }
+  .hist-row .h-title { font-weight: bold; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hist-row .h-meta { font-size: 12px; color: #636e72; margin-top: 2px; }
+  .hist-row .btn-sm { flex-shrink: 0; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <h1>🎯 AI 面试小助手</h1>
   <div class="sub">JD + 简历 → 考点清单 → 出题 → 学习计划 · <span id="kbInfo"></span></div>
+
+  <div class="card" id="histCard">
+    <h2>📚 历史备考记录 <button class="btn-sm" id="histRefresh">刷新</button></h2>
+    <div id="histList" class="t-meta">加载中…</div>
+  </div>
 
   <div class="card">
     <h2>1. 上传简历（PDF）</h2>
@@ -103,6 +115,10 @@
       <button id="btnExport" class="ghost">⬇️ 导出复习册</button>
     </div>
     <div id="genProgress" class="t-meta"></div>
+    <div class="interview-panel" id="ivHistoryBox">
+      <h2 style="font-size:14px;color:#0984e3">🎬 面试记录</h2>
+      <div id="ivHistoryList" class="t-meta">暂无</div>
+    </div>
   </div>
 
   <div class="card hidden" id="planCard">
@@ -210,6 +226,8 @@ async function poll(id) {
   render(result);
   refresh();
   showQuestions();
+  loadHistory();
+  loadInterviewHistory();
 }
 
 const badge = p => `<span class="badge ${esc(p)}">${p === "high" ? "高频" : p === "mid" ? "中频" : "低频"}</span>`;
@@ -338,6 +356,7 @@ async function startInterview(topic) {
   ivPanel();
   showChat();
   if (iv.finished) renderReport(iv);
+  loadInterviewHistory();
 }
 
 function ivPanel() {
@@ -363,6 +382,8 @@ function ivPanel() {
   document.getElementById("ivTopic").textContent = iv.topic;
   const endBtn = document.getElementById("ivEnd");
   endBtn.disabled = false;
+  // 已结束的面试（含历史回看）：隐藏结束按钮，仅展示对话与报告
+  endBtn.style.display = iv.finished ? "none" : "";
   document.getElementById("ivReport").innerHTML = "";
   document.getElementById("ivPanel").scrollIntoView({ behavior: "smooth" });
 }
@@ -401,7 +422,7 @@ async function submitAnswer(payload, btn) {
     if (!r.ok) { alert(`操作失败：${await apiErr(r)}`); return; }
     iv = await r.json();
     showChat();
-    if (iv.finished) renderReport(iv);
+    if (iv.finished) { renderReport(iv); loadInterviewHistory(); }
   } catch (e) { alert(`网络错误：${e.message}`); }
   finally {
     ivSending = false;
@@ -445,8 +466,97 @@ function renderReport(iv) {
   if (endBtn) endBtn.disabled = true;
 }
 
+/* ===== 历史备考记录 ===== */
+async function loadHistory() {
+  try {
+    const r = await fetch("/api/analyses");
+    if (!r.ok) { $("histList").textContent = `加载失败：${await apiErr(r)}`; return; }
+    const items = await r.json();
+    if (!items.length) { $("histList").textContent = "还没有记录，完成一次分析后会出现在这里"; return; }
+    $("histList").innerHTML = items.map(a => {
+      const title = a.position || a.jd_title || `分析 #${a.id}`;
+      const st = { done: "✅", failed: "❌", running: "⏳", pending: "⏳" }[a.status] || esc(a.status);
+      return `<div class="hist-row">
+        <div class="h-main">
+          <div class="h-title">#${a.id} ${esc(title)}${a.company ? ` · ${esc(a.company)}` : ""}</div>
+          <div class="h-meta">${st} ${esc(a.created_at)} · ${a.topic_total} 考点 / ${a.gap_count} 盲区</div>
+        </div>
+        <button class="btn-sm load-analysis" data-id="${a.id}">载入</button>
+      </div>`;
+    }).join("");
+  } catch (e) { $("histList").textContent = `网络错误：${e.message}`; }
+}
+
+async function loadAnalysis(id) {
+  const r = await fetch(`/api/analyses/${id}`);
+  if (!r.ok) { alert(`载入失败：${await apiErr(r)}`); return; }
+  const d = await r.json();
+  if (d.status === "running" || d.status === "pending") {
+    analysisId = id; store.save();
+    $("events").textContent = `已接上分析 #${id} 的进度…`;
+    poll(id);
+    $("events").scrollIntoView({ behavior: "smooth" });
+    return;
+  }
+  if (d.status !== "done" || !d.result) {
+    alert(`分析 #${id} 状态为 ${d.status}，无法载入${d.error ? `：${d.error}` : ""}`);
+    return;
+  }
+  analysisId = id; result = d.result;
+  store.save();
+  render(result);
+  showQuestions();
+  loadInterviewHistory();
+  document.getElementById("resultCard").scrollIntoView({ behavior: "smooth" });
+}
+
+$("histRefresh").addEventListener("click", loadHistory);
+$("histList").addEventListener("click", e => {
+  const btn = e.target.closest(".load-analysis");
+  if (btn) loadAnalysis(parseInt(btn.dataset.id, 10));
+});
+
+/* ===== 面试记录回看 ===== */
+async function loadInterviewHistory() {
+  if (!analysisId) return;
+  const box = document.getElementById("ivHistoryBox");
+  try {
+    const r = await fetch(`/api/analyses/${analysisId}/interviews`);
+    if (!r.ok) return;
+    const items = await r.json();
+    box.classList.toggle("hidden", false);
+    $("ivHistoryList").innerHTML = items.length ? items.map(v => {
+      const st = v.status === "finished" ? "✅ 已结束" : v.status === "failed" ? "💥 失败" : "⏳ 进行中";
+      const score = v.overall != null ? ` · 总分 ${v.overall}` : "";
+      return `<div class="hist-row">
+        <div class="h-main">
+          <div class="h-title">${esc(v.topic)}</div>
+          <div class="h-meta">${st} · ${esc(v.created_at)} · 上限 ${v.max_rounds} 轮${score}</div>
+        </div>
+        <button class="btn-sm review-iv" data-id="${v.id}" data-topic="${esc(v.topic)}">${v.status === "finished" ? "回看" : "继续"}</button>
+      </div>`;
+    }).join("") : "暂无面试记录";
+  } catch { /* 网络错误不打断主流程 */ }
+}
+
+async function reviewInterview(id, topic) {
+  const r = await fetch(`/api/interviews/${id}`);
+  if (!r.ok) { alert(`读取失败：${await apiErr(r)}`); return; }
+  const d = await r.json();
+  iv = { ...d, id, topic: topic || "历史面试" };
+  ivPanel();          // 已结束 → 自动隐藏结束按钮与输入框；进行中 → 可继续作答
+  showChat();
+  if (iv.report) renderReport(iv);
+}
+
+$("ivHistoryList").addEventListener("click", e => {
+  const btn = e.target.closest(".review-iv");
+  if (btn) reviewInterview(parseInt(btn.dataset.id, 10), btn.dataset.topic);
+});
+
 /* ===== 启动恢复：上次未完成/已完成的分析自动挂回 ===== */
 (function restore() {
+  loadHistory();
   const s = store.load();
   if (s.analysisId) {
     analysisId = s.analysisId;

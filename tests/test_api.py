@@ -107,6 +107,32 @@ def test_full_prep_and_interview_flow(fake_env, sample_resume_pdf, sample_jd_tex
     assert any(item["id"] == iv for item in history)
 
 
+def test_analyses_history_list(fake_env, sample_resume_pdf, sample_jd_text):
+    """GET /api/analyses：倒序历史列表，带岗位/考点统计。"""
+    client = _client(fake_env)
+    assert client.get("/api/analyses").json() == []  # 空库返回空列表
+
+    with open(sample_resume_pdf, "rb") as f:
+        rid = client.post("/api/resumes", files={"file": ("r.pdf", f, "application/pdf")}).json()["id"]
+    jid = client.post("/api/jds", json={"title": "Agent 实习生", "company": "示例", "content": sample_jd_text}).json()["id"]
+    aid = client.post("/api/analyses", json={"jd_id": jid, "resume_id": rid}).json()["id"]
+    for _ in range(120):
+        d = client.get(f"/api/analyses/{aid}").json()
+        if d["status"] != "running":
+            break
+        time.sleep(0.2)
+
+    items = client.get("/api/analyses").json()
+    assert len(items) == 1
+    item = items[0]
+    assert item["id"] == aid
+    assert item["status"] == "done"
+    assert item["position"], "完成的 analyses 应带岗位名"
+    assert item["jd_title"] == "Agent 实习生"
+    assert item["company"] == "示例"
+    assert item["topic_total"] > 0
+
+
 def test_interview_topic_must_belong_to_analysis(fake_env, sample_resume_pdf, sample_jd_text):
     client = _client(fake_env)
     with open(sample_resume_pdf, "rb") as f:

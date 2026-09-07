@@ -72,6 +72,27 @@ def create_jd(body: CreateJDBody, session: Session = Depends(get_session)):
     return {"id": jd.id}
 
 
+@router.get("/analyses")
+def list_analyses(session: Session = Depends(get_session)):
+    """历史备考记录（倒序，最多 50 条），供前端历史列表载入。"""
+    items = (session.query(Analysis).order_by(Analysis.id.desc()).limit(50).all())
+    out = []
+    for a in items:
+        result = a.result or {}
+        aligns = result.get("alignments", [])
+        out.append({
+            "id": a.id,
+            "status": a.status,
+            "created_at": a.created_at.strftime("%m-%d %H:%M"),
+            "position": result.get("position", ""),
+            "jd_title": a.jd.title if a.jd else "",
+            "company": a.jd.company if a.jd else "",
+            "topic_total": len(aligns),
+            "gap_count": sum(1 for x in aligns if x.get("status") == "gap"),
+        })
+    return out
+
+
 @router.post("/analyses")
 def create_analysis(body: CreateAnalysisBody, session: Session = Depends(get_session)):
     jd, resume = session.get(JD, body.jd_id), session.get(Resume, body.resume_id)
