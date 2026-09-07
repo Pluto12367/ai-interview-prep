@@ -129,3 +129,10 @@ def make_session():
     """后台线程等脱离请求生命周期场景用的独立会话。"""
     get_engine()
     return _SessionLocal()
+
+
+def _reset_engines():
+    """测试专用：丢弃模块级 engine 缓存，让下一次 get_engine 读新配置。"""
+    global _engine, _SessionLocal
+    _engine = None
+    _SessionLocal = None

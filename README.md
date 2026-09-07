@@ -2,6 +2,7 @@
 
 > 输入简历 + 目标岗位 JD → LangGraph Agent 拆解考点、三色标记掌握状态 → RAG 双路径出题 → 学习计划打卡 → 一键导出复习册
 
+![CI](https://github.com/Pluto12367/ai-interview-prep/actions/workflows/ci.yml/badge.svg)
 ![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
 ![LangGraph](https://img.shields.io/badge/LangGraph-Agent编排-1C3C3C)
@@ -159,19 +160,26 @@ EVAL_JUDGE_PROVIDER=glm .venv/Scripts/python scripts/run_eval.py --suite prep --
 报告输出到 `eval_reports/`（仓库内保留一份真实样例）。样例报告曾直接暴露真实问题：
 embedding 余额耗尽 → 4 条 `expect_rag=true` 用例规则失败，精准定位到「知识库检索不可用」而非出题质量。
 
-## 🧯 冒烟测试
+## 🧯 测试策略
 
-fake 模式全链路冒烟（15 项断言，零 API 成本）：
+三层防护，全部零 API 成本：
 
-```bash
-cd backend
-LLM_PROVIDER=fake LLM_FALLBACK_PROVIDER=fake EMBEDDING_PROVIDER=fake \
-CHROMA_DIR=./data/chroma_fake RAG_HIT_THRESHOLD=0.08 \
-DATABASE_URL="sqlite:///绝对路径/data/smoke.db" \
-../.venv/Scripts/python -m uvicorn app.main:app --port 8001
-# 另开终端
-.venv/Scripts/python scripts/smoke_test.py
-```
+1. **pytest 单测/集成**（`tests/`，25 例，CI 强制执行）：LangGraph 图逻辑（面试循环收敛、FORCE_END、哨兵不误触、transcript 不重复累积——每个用例对应一个真实踩过的坑）、LLM 降级链路、API 校验与全链路、评测模块。
+   ```bash
+   python -m pip install -r requirements-dev.txt
+   python -m pytest tests/ -q
+   ```
+2. **端到端冒烟**（`scripts/smoke_test.py`，15 项断言）：对运行中的 fake 模式服务做真实 HTTP 验收。
+   ```bash
+   cd backend
+   LLM_PROVIDER=fake LLM_FALLBACK_PROVIDER=fake EMBEDDING_PROVIDER=fake \
+   CHROMA_DIR=./data/chroma_fake RAG_HIT_THRESHOLD=0.08 \
+   DATABASE_URL="sqlite:///绝对路径/data/smoke.db" \
+   ../.venv/Scripts/python -m uvicorn app.main:app --port 8001
+   # 另开终端
+   .venv/Scripts/python scripts/smoke_test.py
+   ```
+3. **评测回归**（见下节）：守 Prompt 质量。
 
 ## 🗺 Roadmap
 
@@ -180,6 +188,7 @@ DATABASE_URL="sqlite:///绝对路径/data/smoke.db" \
 - [x] 学习计划打卡 / Markdown 复习册导出
 - [x] 模拟面试官：LangGraph 循环状态机 + interrupt 多轮追问 + 结构化评分报告
 - [x] 评测闭环：规则断言 + LLM-as-judge 回归（judge/被评模型可错开）
+- [x] pytest 测试套件 + GitHub Actions CI（fake 模式，零成本）
 - [ ] 面试复盘诊断：真实面试问答 → 薄弱点定位 → 定向补练
 - [ ] SSE 流式输出
 

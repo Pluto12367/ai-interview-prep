@@ -142,10 +142,11 @@ def ask_node(state: InterviewState) -> dict:
 
 def pause_node(state: InterviewState) -> dict:
     """人工介入点：抛出问题后在此挂起，直到候选人作答（Command(resume=...))。
-    resume 返回候选人的回答（或 FORCE_END 哨兵），追加到 transcript 后交给 judge。"""
+    resume 返回候选人的回答（或 FORCE_END 哨兵），追加到 transcript 后交给 judge。
+    哨兵路径不返回 transcript 键，避免空列表覆盖掉已有对话。"""
     answer = interrupt(value=None)
     if is_force_end(answer):
-        return {"last_answer": answer, "transcript": [], "phase": "judging"}
+        return {"last_answer": answer, "phase": "judging"}
     answer = (answer or "").strip()
     transcript = list(state.get("transcript") or [])
     if answer:
