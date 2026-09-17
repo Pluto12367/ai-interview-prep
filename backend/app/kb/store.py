@@ -19,6 +19,8 @@ from ..config import get_settings
 logger = logging.getLogger(__name__)
 
 FAKE_DIM = 384
+# GLM embedding 单次批量上限，ingest 大目录时分批调用，避免整批失败
+EMBED_BATCH_SIZE = 32
 
 
 def _fake_embed(text: str) -> list[float]:
@@ -38,6 +40,8 @@ class Embedder:
         self._settings = settings or get_settings()
 
     def embed(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
         if self._settings.embedding_provider == "fake":
             return [_fake_embed(t) for t in texts]
         if self._settings.embedding_provider == "glm":
@@ -48,9 +52,15 @@ class Embedder:
             if not self._settings.glm_api_key:
                 raise LLMError("GLM_API_KEY 未配置，embedding 无法调用")
             client = _openai_client(self._settings.glm_api_key, self._settings.glm_base_url)
-            resp = client.embeddings.create(
-                model=self._settings.glm_embedding_model, input=texts)
-            return [item.embedding for item in resp.data]
+            vectors: list[list[float]] = []
+            for i in range(0, len(texts), EMBED_BATCH_SIZE):
+                resp = client.embeddings.create(
+                    model=self._settings.glm_embedding_model,
+                    input=texts[i:i + EMBED_BATCH_SIZE])
+                vectors.extend(item.embedding for item in resp.data)
+            if len(vectors) != len(texts):
+                raise LLMError(f"embedding 返回数量不匹配：请求 {len(texts)}，返回 {len(vectors)}")
+            return vectors
         raise ValueError(f"未知 embedding provider: {self._settings.embedding_provider}")
 
 

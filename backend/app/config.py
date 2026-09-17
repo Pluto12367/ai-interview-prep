@@ -37,6 +37,9 @@ class Settings(BaseSettings):
 
     host: str = "127.0.0.1"
     port: int = 8000
+    reload: bool = False  # 仅本地开发调试用；backend/run.py 读取
+    # CORS 允许来源（逗号分隔）。部署到非本机访问时需加入实际来源
+    cors_origins: str = "http://127.0.0.1:8000,http://localhost:8000"
 
 
 @lru_cache

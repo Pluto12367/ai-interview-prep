@@ -17,9 +17,11 @@ if stale:
     logging.warning("已把 %d 个服务重启遗留的 running 分析标记为 failed", stale)
 
 app = FastAPI(title="AI 面试小助手", version="0.1.0")
+_settings = get_settings()
+_origins = [o.strip() for o in _settings.cors_origins.split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://127.0.0.1:8000", "http://localhost:8000"],
+    allow_origins=_origins or ["http://127.0.0.1:8000", "http://localhost:8000"],
     allow_methods=["*"], allow_headers=["*"],
 )
 app.include_router(prep.router)

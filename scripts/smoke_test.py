@@ -1,5 +1,9 @@
-"""包一验收冒烟：fake LLM 全链路 + 参数校验。运行：
-cd backend && LLM_PROVIDER=fake ..\\.venv\\Scripts\\python ../data/_smoke_pkg1.py
+r"""包一验收冒烟：fake LLM 全链路 + 参数校验。运行（Windows，两个终端）：
+  cd backend
+  LLM_PROVIDER=fake LLM_FALLBACK_PROVIDER=fake EMBEDDING_PROVIDER=fake \
+  CHROMA_DIR=./data/chroma_fake RAG_HIT_THRESHOLD=0.08 \
+  ..\.venv\Scripts\python -m uvicorn app.main:app --port 8001
+  ..\.venv\Scripts\python ..\scripts\smoke_test.py
 """
 import os
 import sys
