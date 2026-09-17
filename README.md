@@ -19,7 +19,8 @@ An end-to-end interview-prep Agent app: parses your resume & target JD, decompos
 - **简历三色对齐**：逐考点对照简历标记 ✅已覆盖 / ⚠️需补强 / ❌盲区，附简历原文依据与备考建议——一眼看出该练什么
 - **RAG 双路径出题**：考点命中本地知识库（相似度过阈值）则基于你的笔记出题并附引用；未命中则自由生成，并把好题回沉知识库，越用越准
 - **模拟面试官**：针对单个考点，AI 面试官结合简历与知识库连续追问 2-3 轮，逐题即时评分，结束生成结构化评估报告（综合分/亮点/不足/建议）
-- **学习计划**：盲区优先、高频优先排序，均分到 N 天，逐题打卡
+- **学习计划**：盲区优先、高频优先排序，均分到 N 天；可设目标面试日自动倒排压缩
+- **错题本 + 间隔复习**：每题练完自评「会/模糊/不会」，非「会」自动安排间隔复习（不会 = 1/3/7 天梯度，模糊 = 2 天），复习任务带 🔁 标记出现在后续日期，重排计划不丢进度
 - **Markdown 复习册导出**：考点清单 + 全部题目答案，手机可刷
 - **工程可用性**：LLM 主备双通道自动降级；fake 模式无 Key 也能全链路联调
 
@@ -74,7 +75,7 @@ An end-to-end interview-prep Agent app: parses your resume & target JD, decompos
 git clone https://github.com/Pluto12367/ai-interview-prep.git
 cd ai-interview-prep
 py -3.13 -m venv .venv
-.venv/Scripts/pip install -r requirements.txt
+.venv/Scripts/pip install -r requirements.txt   # 需要完全可复现环境时用 requirements.lock
 copy .env.example .env      # 填入 GLM_API_KEY / DEEPSEEK_API_KEY；或先用 fake 模式联调
 
 cd backend
@@ -134,12 +135,14 @@ cd backend && ..\.venv\Scripts\python -m app.kb.ingest ../knowledge
 | GET | /api/analyses/{id} | 轮询进度与结果 |
 | POST | /api/analyses/{id}/questions | 对单考点出题（RAG 双路径） |
 | POST | /api/analyses/{id}/interviews | 针对某考点发起模拟面试，返回首问 |
-| POST | /api/interviews/{id}/answer | 提交作答（`__FORCE_END__` 提前结束评分） |
+| POST | /api/interviews/{id}/answer | 提交作答（`force_end: true` 提前结束评分，此时 answer 可为空） |
 | GET | /api/interviews/{id} | 会话快照（对话/逐轮评分/报告） |
+| DELETE | /api/interviews/{id} | 删除面试（DB 记录与 checkpointer 会话状态一并清理） |
 | GET | /api/analyses/{id}/interviews | 该分析的面试历史列表 |
-| POST | /api/plan | 生成学习计划（盲区优先、高频优先） |
-| GET | /api/analyses/{id}/plan | 按天查看计划 |
+| POST | /api/plan | 生成学习计划（盲区优先、高频优先；`interview_date` 可选，设置后自动倒排压缩） |
+| GET | /api/analyses/{id}/plan | 按天查看计划（含 🔁 复习任务与自评结果） |
 | POST | /api/tasks/{id}/toggle | 打卡/取消 |
+| POST | /api/tasks/{id}/mastery | 自评掌握度（known/fuzzy/unknown），非「会」自动排间隔复习 |
 | GET | /api/analyses/{id}/export | 导出 Markdown 复习册 |
 | GET | /api/kb/status | 知识库片段数 |
 
@@ -164,7 +167,7 @@ embedding 余额耗尽 → 4 条 `expect_rag=true` 用例规则失败，精准�
 
 三层防护，全部零 API 成本：
 
-1. **pytest 单测/集成**（`tests/`，25 例，CI 强制执行）：LangGraph 图逻辑（面试循环收敛、FORCE_END、哨兵不误触、transcript 不重复累积——每个用例对应一个真实踩过的坑）、LLM 降级链路、API 校验与全链路、评测模块。
+1. **pytest 单测/集成**（`tests/`，38 例，CI 强制执行）：LangGraph 图逻辑（面试循环收敛、FORCE_END、哨兵不误触、transcript 不重复累积、作答中途失败断点恢复——每个用例对应一个真实踩过的坑）、LLM 降级链路与输出 schema 校验、API 校验与全链路、评测模块、前端静态检查（script 配对 + JS 语法）。
    ```bash
    python -m pip install -r requirements-dev.txt
    python -m pytest tests/ -q
@@ -190,6 +193,7 @@ embedding 余额耗尽 → 4 条 `expect_rag=true` 用例规则失败，精准�
 - [x] 评测闭环：规则断言 + LLM-as-judge 回归（judge/被评模型可错开）
 - [x] pytest 测试套件 + GitHub Actions CI（fake 模式，零成本）
 - [x] 历史备考记录载入 / 面试记录回看与续答
+- [x] 错题本与间隔复习（自评驱动 1/3/7 天梯度）、面试日期倒排计划
 - [ ] Docker 一键部署
 - [ ] 面试复盘诊断：真实面试问答 → 薄弱点定位 → 定向补练
 - [ ] SSE 流式输出
