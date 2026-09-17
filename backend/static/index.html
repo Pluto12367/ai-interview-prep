@@ -44,6 +44,15 @@
   .task { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; padding: 4px 0; }
   .task.done .t-text { text-decoration: line-through; color: #b2bec3; }
   .task input { margin-top: 3px; }
+  .task .t-text { flex: 1; }
+  .task .rep { font-size: 11px; color: #e17055; border: 1px solid #e17055; border-radius: 4px; padding: 0 4px; margin-left: 6px; white-space: nowrap; }
+  .m-btns { display: flex; gap: 4px; flex-shrink: 0; }
+  .m-btn { font-size: 11px; padding: 2px 8px; margin-top: 0; border-radius: 10px; background: #fff; color: #636e72; border: 1px solid #dfe6e9; }
+  .m-btn.active { background: #0984e3; color: #fff; border-color: #0984e3; }
+  .m-btn[data-m="known"].active { background: #00b894; border-color: #00b894; }
+  .m-btn[data-m="fuzzy"].active { background: #fdcb6e; border-color: #fdcb6e; color: #2d3436; }
+  .m-btn[data-m="unknown"].active { background: #d63031; border-color: #d63031; }
+  .wrongbook-line { font-size: 12.5px; color: #636e72; background: #fffbf2; border: 1px dashed #fdcb6e; border-radius: 6px; padding: 6px 10px; margin: 8px 0; }
   .actions { display: flex; gap: 10px; flex-wrap: wrap; }
   /* 模拟面试 */
   .interview-panel { border-top: 1px dashed #dfe6e9; margin-top: 14px; padding-top: 12px; }
@@ -125,6 +134,7 @@
     <h2>📅 每日练习计划</h2>
     <div class="row" style="align-items:flex-end">
       <div><label>计划天数</label><input type="number" id="planDays" value="7" min="1" max="60"></div>
+      <div><label>目标面试日（可选，自动倒排）</label><input type="date" id="ivDate"></div>
       <div style="flex:0"><button id="btnPlan2">生成 / 重排计划</button></div>
     </div>
     <div id="planList"></div>
@@ -307,24 +317,43 @@ $("btnPlan").addEventListener("click", () => { $("planCard").classList.remove("h
 $("btnPlan2").addEventListener("click", makePlan);
 
 async function makePlan() {
+  const body = { analysis_id: analysisId, days: parseInt($("planDays").value) || 7 };
+  const ivDate = $("ivDate").value;
+  if (ivDate) body.interview_date = ivDate;
   const r = await fetch("/api/plan", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ analysis_id: analysisId, days: parseInt($("planDays").value) || 7 })
+    body: JSON.stringify(body)
   });
   if (!r.ok) { $("planList").textContent = await apiErr(r); return; }
   const d = await r.json();
-  $("planList").textContent = `已排 ${d.created} 题 / ${d.days} 天`;
+  let head = `已排 ${d.created} 题 / ${d.days} 天`;
+  if (d.compressed) head += ` · ⏰ 面试 ${esc(d.interview_date || "")} 前倒排完成`;
+  else if (d.interview_date) head += ` · 📅 面试 ${esc(d.interview_date)}`;
+  if (d.review_tasks) head += ` · 🔁 复习 ${d.review_tasks} 项`;
   const pr = await fetch(`/api/analyses/${analysisId}/plan`);
   if (!pr.ok) { $("planList").textContent = await apiErr(pr); return; }
   const plan = await pr.json();
-  $("planList").innerHTML = plan.map(day => `
+
+  // 错题摘要：每题取最近一次自评（任务已按日期升序，同题后出现的覆盖先出现的）
+  const seen = new Map();  // question -> mastery
+  plan.forEach(day => day.tasks.forEach(t => { if (t.mastery) seen.set(t.question, t.mastery); }));
+  const nFuzzy = [...seen.values()].filter(m => m === "fuzzy").length;
+  const nUnknown = [...seen.values()].filter(m => m === "unknown").length;
+  const wb = (nFuzzy || nUnknown)
+    ? `<div class="wrongbook-line">📕 错题本：${nFuzzy + nUnknown} 题待巩固（模糊 ${nFuzzy} / 不会 ${nUnknown}）——已自动安排间隔复习</div>`
+    : "";
+
+  $("planList").innerHTML = head + wb + plan.map(day => `
     <div class="daybox">
       <div class="d-head">Day ${day.day + 1} · ${esc(day.date)}</div>
-      ${day.tasks.map(t => `
+      ${day.tasks.map(t => {
+        const mBtn = m => `<button class="m-btn ${t.mastery === m ? "active" : ""}" data-task-id="${t.task_id}" data-m="${m}">${{known: "会", fuzzy: "模糊", unknown: "不会"}[m]}</button>`;
+        return `
         <div class="task ${t.done ? "done" : ""}">
           <input type="checkbox" data-task-id="${t.task_id}" ${t.done ? "checked" : ""}>
-          <div class="t-text"><b>[${esc(t.topic)}]</b> ${esc(t.question)}</div>
-        </div>`).join("")}
+          <div class="t-text"><b>[${esc(t.topic)}]</b> ${esc(t.question)}${t.is_repeat ? '<span class="rep">🔁 复习</span>' : ""}</div>
+          <div class="m-btns">${mBtn("known")}${mBtn("fuzzy")}${mBtn("unknown")}</div>
+        </div>`; }).join("")}
     </div>`).join("");
 }
 
@@ -335,6 +364,21 @@ $("planList").addEventListener("change", async e => {
   const r = await fetch(`/api/tasks/${cb.dataset.taskId}/toggle`, { method: "POST" });
   if (!r.ok) { cb.checked = !cb.checked; alert(await apiErr(r)); return; }
   cb.closest(".task").classList.toggle("done", cb.checked);
+});
+
+// 自评掌握度：会/模糊/不会。非「会」会安排间隔复习，刷新整卡以显示新复习日
+$("planList").addEventListener("click", async e => {
+  const btn = e.target.closest(".m-btn");
+  if (!btn) return;
+  const r = await fetch(`/api/tasks/${btn.dataset.taskId}/mastery`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mastery: btn.dataset.m })
+  });
+  if (!r.ok) { alert(await apiErr(r)); return; }
+  const d = await r.json();
+  if (d.scheduled_reviews && d.scheduled_reviews.length)
+    d.scheduled_reviews.sort().forEach(x => console.info("已安排复习：", x));
+  makePlan();
 });
 
 $("btnExport").addEventListener("click", () => {
@@ -446,7 +490,7 @@ function forceEnd() {
   if (!confirm("提前结束并生成评分报告？")) return;
   const btn = document.getElementById("ivEnd");
   btn.disabled = true;
-  submitAnswer({ answer: "（候选人提前结束面试）", force_end: true }, btn);
+  submitAnswer({ answer: "", force_end: true }, btn);
 }
 
 function renderReport(iv) {
@@ -534,6 +578,7 @@ async function loadInterviewHistory() {
           <div class="h-meta">${st} · ${esc(v.created_at)} · 上限 ${v.max_rounds} 轮${score}</div>
         </div>
         <button class="btn-sm review-iv" data-id="${v.id}" data-topic="${esc(v.topic)}">${v.status === "finished" ? "回看" : "继续"}</button>
+        <button class="btn-sm del-iv" data-id="${v.id}">删除</button>
       </div>`;
     }).join("") : "暂无面试记录";
   } catch { /* 网络错误不打断主流程 */ }
@@ -549,7 +594,15 @@ async function reviewInterview(id, topic) {
   if (iv.report) renderReport(iv);
 }
 
-$("ivHistoryList").addEventListener("click", e => {
+$("ivHistoryList").addEventListener("click", async e => {
+  const del = e.target.closest(".del-iv");
+  if (del) {
+    if (!confirm("删除这条面试记录？对话与报告将一并清除，不可恢复。")) return;
+    const r = await fetch(`/api/interviews/${del.dataset.id}`, { method: "DELETE" });
+    if (!r.ok) { alert(`删除失败：${await apiErr(r)}`); return; }
+    loadInterviewHistory();
+    return;
+  }
   const btn = e.target.closest(".review-iv");
   if (btn) reviewInterview(parseInt(btn.dataset.id, 10), btn.dataset.topic);
 });

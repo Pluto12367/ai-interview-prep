@@ -17,7 +17,7 @@ class StartInterviewBody(BaseModel):
 
 
 class AnswerBody(BaseModel):
-    answer: str = Field(min_length=1)
+    answer: str = ""  # force_end=True 时允许为空
     force_end: bool = False  # 显式结束标志，替代容易被用户输入误触的字符串哨兵
 
 
@@ -73,7 +73,7 @@ def answer(iv_id: int, body: AnswerBody, session: Session = Depends(get_session)
     if iv.status == "finished":
         raise HTTPException(400, "面试已结束")
     content = body.answer.strip()
-    if not content:
+    if not content and not body.force_end:
         raise HTTPException(400, "answer 不能为空")
 
     # 成功推进到评分后才置 finished；失败保持 active，会话可继续作答
@@ -114,6 +114,21 @@ def get_interview(iv_id: int, session: Session = Depends(get_session)):
     except Exception:  # noqa: BLE001 图状态缺失时退化为仅元信息
         state = {"transcript": [], "gradings": [], "report": iv.report, "phase": "unknown"}
     return _snapshot_payload(session, iv, state)
+
+
+@router.delete("/interviews/{iv_id}")
+def delete_interview(iv_id: int, session: Session = Depends(get_session)):
+    """删除面试：DB 元信息与 checkpointer 里的会话状态一并清理，防 graph.db 无限增长。"""
+    iv = session.get(Interview, iv_id)
+    if not iv:
+        raise HTTPException(404, "面试不存在")
+    session.delete(iv)
+    session.commit()
+    try:
+        interview_graph.delete_interview_thread(iv_id)
+    except Exception:  # noqa: BLE001 图状态缺失/清理失败不阻塞删除
+        logger.warning("清理面试 %s 的图状态失败（忽略）", iv_id)
+    return {"deleted": iv_id}
 
 
 @router.get("/analyses/{analysis_id}/interviews")

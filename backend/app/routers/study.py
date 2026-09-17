@@ -1,5 +1,6 @@
 import logging
 from datetime import date, timedelta
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
@@ -14,6 +15,18 @@ router = APIRouter(prefix="/api", tags=["study"])
 
 STATUS_TEXT = {"covered": "✅ 已覆盖", "partial": "⚠️ 需补强", "gap": "❌ 盲区"}
 
+# 错题间隔复习：首次自评「不会」排 1/3/7 天梯度，「模糊」排 2 天；
+# 复习任务上再次自评只排下一个间隔，防止无限级联
+REPEAT_OFFSETS_FIRST = {"fuzzy": (2,), "unknown": (1, 3, 7)}
+REPEAT_OFFSETS_NEXT = {"fuzzy": (2,), "unknown": (3,)}
+
+
+def _parse_date(s: str) -> date | None:
+    try:
+        return date.fromisoformat(s)
+    except ValueError:
+        return None
+
 
 class GenQuestionsBody(BaseModel):
     topic: str = Field(min_length=1)
@@ -23,6 +36,11 @@ class GenQuestionsBody(BaseModel):
 class CreatePlanBody(BaseModel):
     analysis_id: int
     days: int = Field(default=14, ge=1, le=60)
+    interview_date: str = ""  # 可选 YYYY-MM-DD；传入则更新到分析并驱动计划倒排
+
+
+class MasteryBody(BaseModel):
+    mastery: Literal["known", "fuzzy", "unknown"]
 
 
 @router.post("/analyses/{analysis_id}/questions")
@@ -65,13 +83,53 @@ def list_questions(analysis_id: int, session: Session = Depends(get_session)):
              "rag_refs": q.rag_refs} for q in questions]
 
 
+def _schedule_repeats(session: Session, task: StudyTask, offsets) -> list[str]:
+    """为自评非「会」的任务安排间隔复习（幂等：同题目同日期已存在则跳过）。"""
+    base = date.fromisoformat(task.scheduled_date)
+    created_dates = []
+    for off in offsets:
+        sched = (base + timedelta(days=off)).isoformat()
+        exists = session.query(StudyTask.id).filter_by(
+            analysis_id=task.analysis_id, question_id=task.question_id,
+            scheduled_date=sched).first()
+        if exists:
+            continue
+        session.add(StudyTask(
+            analysis_id=task.analysis_id, question_id=task.question_id,
+            topic=task.topic, day_index=task.day_index + off,
+            scheduled_date=sched, done=False, mastery=None))
+        created_dates.append(sched)
+    return created_dates
+
+
 @router.post("/plan")
 def create_plan(body: CreatePlanBody, session: Session = Depends(get_session)):
-    """按盲区优先、高频优先排序题目，均分到 days 天，生成每日打卡任务。"""
+    """按盲区优先、高频优先排序题目，均分到 days 天，生成每日打卡任务。
+
+    - interview_date 已设置且早于 days 天后：计划自动压缩到面试日前一天（倒排），
+      优先级排序保证被压缩掉的低优先题目排在面试日之后；
+    - 重建时保留每题的 done/mastery（按最近一次自评），错题的复习任务随之重排。
+    """
     analysis = session.get(Analysis, body.analysis_id)
     if not analysis or not analysis.result:
         raise HTTPException(404, "分析不存在或未完成")
 
+    interview_date = None
+    if body.interview_date:
+        if _parse_date(body.interview_date) is None:
+            raise HTTPException(422, "interview_date 格式应为 YYYY-MM-DD")
+        interview_date = body.interview_date
+        analysis.interview_date = interview_date  # 允许后补/修改，随计划一起落库
+
+    # 重排前记录已打卡与最近一次自评：计划结构变化不应清零练习进度
+    prev_tasks = (session.query(StudyTask)
+                  .filter_by(analysis_id=body.analysis_id)
+                  .order_by(StudyTask.scheduled_date, StudyTask.id).all())
+    done_qids = {t.question_id for t in prev_tasks if t.done}
+    mastery_by_qid: dict[int, str] = {}
+    for t in prev_tasks:  # 已按时间升序，后写覆盖 => 每题取最近一次自评
+        if t.mastery:
+            mastery_by_qid[t.question_id] = t.mastery
     session.query(StudyTask).filter_by(analysis_id=body.analysis_id).delete()
 
     alignments = {a["topic"]: a for a in analysis.result.get("alignments", [])}
@@ -87,35 +145,72 @@ def create_plan(body: CreatePlanBody, session: Session = Depends(get_session)):
     ordered = sorted(questions, key=_priority)
     if not ordered:
         raise HTTPException(400, "该分析还没有题目，请先生成题目")
-    per_day = -(-len(ordered) // body.days)  # ceil
+
+    days = body.days
+    compressed = False
+    iv_date = _parse_date(analysis.interview_date) if analysis.interview_date else None
     today = date.today()
+    if iv_date is not None and iv_date >= today:
+        days_before = (iv_date - today).days + 1  # 面试当天也算可练
+        if days_before < days:
+            days, compressed = days_before, True
+
+    per_day = -(-len(ordered) // days)  # ceil
     tasks = []
+    base_by_qid: dict[int, StudyTask] = {}
+    day_index = 0
     for i, q in enumerate(ordered):
         day_index = i // per_day
         t = StudyTask(analysis_id=body.analysis_id, question_id=q.id, topic=q.topic,
                       day_index=day_index,
-                      scheduled_date=(today + timedelta(days=day_index)).isoformat())
+                      scheduled_date=(today + timedelta(days=day_index)).isoformat(),
+                      done=q.id in done_qids,
+                      mastery=mastery_by_qid.get(q.id))
         session.add(t)
         tasks.append(t)
+        base_by_qid[q.id] = t
+
+    # 错题复习重排：保留的自评为 模糊/不会 的题，从新排期日起重新安排复习
+    repeats = 0
+    for q in ordered:
+        m = mastery_by_qid.get(q.id)
+        if m in REPEAT_OFFSETS_FIRST:
+            repeats += len(_schedule_repeats(session, base_by_qid[q.id],
+                                             REPEAT_OFFSETS_FIRST[m]))
     session.commit()
-    return {"created": len(tasks), "days": day_index + 1 if tasks else 0}
+    return {"created": len(tasks), "days": day_index + 1 if tasks else 0,
+            "done_preserved": sum(1 for t in tasks if t.done),
+            "review_tasks": repeats, "compressed": compressed,
+            "interview_date": analysis.interview_date}
 
 
 @router.get("/analyses/{analysis_id}/plan")
 def get_plan(analysis_id: int, session: Session = Depends(get_session)):
+    """按 scheduled_date 分组返回计划（复习任务日期独立于主排期，不能再按 day_index 分组）。
+    is_repeat 标记间隔复习产生的重复任务；mastery 为该次练习的自评结果。"""
     tasks = (session.query(StudyTask).filter_by(analysis_id=analysis_id)
-             .order_by(StudyTask.day_index, StudyTask.id).all())
+             .order_by(StudyTask.scheduled_date, StudyTask.id).all())
     qids = {t.question_id for t in tasks}
     questions = {q.id: q for q in session.query(Question).filter(Question.id.in_(qids))}
-    grouped: dict[int, list] = {}
+
+    # 首任务集合 = 每题（日期最小, id 最小）的任务；其余为间隔复习产生的重复任务
+    by_q: dict[int, list[StudyTask]] = {}
+    for t in tasks:  # 已按日期升序
+        by_q.setdefault(t.question_id, []).append(t)
+    first_ids: set[int] = set()
+    for _, ts in by_q.items():
+        first_ids.add(ts[0].id)
+
+    grouped: dict[str, list] = {}
     for t in tasks:
         q = questions.get(t.question_id)
-        grouped.setdefault(t.day_index, []).append(
-            {"task_id": t.id, "done": t.done, "date": t.scheduled_date,
-             "topic": t.topic, "question": q.question if q else "",
-             "reference_answer": q.reference_answer if q else ""})
-    return [{"day": d, "date": grouped[d][0]["date"], "tasks": grouped[d]}
-            for d in sorted(grouped)]
+        grouped.setdefault(t.scheduled_date, []).append({
+            "task_id": t.id, "done": t.done, "date": t.scheduled_date,
+            "topic": t.topic, "question": q.question if q else "",
+            "reference_answer": q.reference_answer if q else "",
+            "mastery": t.mastery, "is_repeat": t.id not in first_ids})
+    return [{"day": i, "date": d, "tasks": grouped[d]}
+            for i, d in enumerate(sorted(grouped))]
 
 
 @router.post("/tasks/{task_id}/toggle")
@@ -126,6 +221,31 @@ def toggle_task(task_id: int, session: Session = Depends(get_session)):
     task.done = not task.done
     session.commit()
     return {"id": task.id, "done": task.done}
+
+
+@router.post("/tasks/{task_id}/mastery")
+def set_mastery(task_id: int, body: MasteryBody, session: Session = Depends(get_session)):
+    """练习自评：known/fuzzy/unknown。非「会」自动安排间隔复习任务。
+
+    复习任务上再次自评只排下一个间隔（不会 → +3 天，模糊 → +2 天），
+    不会从复习任务上重新铺满 1/3/7 梯度，防止任务无限级联。
+    """
+    task = session.get(StudyTask, task_id)
+    if not task:
+        raise HTTPException(404, "任务不存在")
+
+    task.mastery = body.mastery
+    task.done = True  # 自评过即视为完成本次练习
+
+    earlier = (session.query(StudyTask.id)
+               .filter(StudyTask.analysis_id == task.analysis_id,
+                       StudyTask.question_id == task.question_id,
+                       StudyTask.scheduled_date < task.scheduled_date).first())
+    offsets = (REPEAT_OFFSETS_NEXT if earlier else REPEAT_OFFSETS_FIRST).get(body.mastery, ())
+    review_dates = _schedule_repeats(session, task, offsets) if offsets else []
+    session.commit()
+    return {"id": task.id, "done": task.done, "mastery": task.mastery,
+            "scheduled_reviews": review_dates}
 
 
 @router.get("/analyses/{analysis_id}/export")

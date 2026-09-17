@@ -40,6 +40,12 @@ class Analysis(Base):
     status: Mapped[str] = mapped_column(String(32), default="pending")  # pending/running/done/failed
     result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 列表页汇总（落库时冗余存储，避免列表查询拉全部 result JSON）
+    position: Mapped[str] = mapped_column(String(255), default="")
+    topic_total: Mapped[int] = mapped_column(default=0)
+    gap_count: Mapped[int] = mapped_column(default=0)
+    # 目标面试日期 YYYY-MM-DD（可选，驱动学习计划倒排）
+    interview_date: Mapped[str | None] = mapped_column(String(10), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     jd: Mapped["JD"] = relationship()
@@ -73,6 +79,8 @@ class StudyTask(Base):
     scheduled_date: Mapped[str] = mapped_column(String(10))  # YYYY-MM-DD
     topic: Mapped[str] = mapped_column(String(255))
     done: Mapped[bool] = mapped_column(default=False)
+    # 自评掌握度：known 会 / fuzzy 模糊 / unknown 不会；None = 未自评
+    mastery: Mapped[str | None] = mapped_column(String(16), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
@@ -98,20 +106,45 @@ _engine = None
 _SessionLocal = None
 
 
+def _migrate_columns(engine) -> None:
+    """create_all 只建新表、不会给旧表加列：这里补历史版本缺的列（幂等，已存在则跳过）。"""
+    from sqlalchemy import text
+
+    ddl = [
+        ("analyses", "position", "VARCHAR(255) DEFAULT ''"),
+        ("analyses", "topic_total", "INTEGER DEFAULT 0"),
+        ("analyses", "gap_count", "INTEGER DEFAULT 0"),
+        ("analyses", "interview_date", "VARCHAR(10) DEFAULT NULL"),
+        ("study_tasks", "mastery", "VARCHAR(16) DEFAULT NULL"),
+    ]
+    with engine.begin() as conn:
+        for table, col, col_type in ddl:
+            try:
+                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {col_type}"))
+            except Exception:  # noqa: BLE001 列已存在（duplicate column）
+                pass
+
+
 def get_engine():
     global _engine, _SessionLocal
     if _engine is None:
         settings = get_settings()
-        _engine = create_engine(settings.database_url, connect_args={"check_same_thread": False})
+        url = settings.database_url
+        # check_same_thread 是 SQLite 专属参数，换其他库时不能传
+        connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
+        _engine = create_engine(url, connect_args=connect_args)
 
         def _enable_fk(dbapi_conn, _):
             # SQLite 默认不执行外键约束，显式打开
             dbapi_conn.execute("PRAGMA foreign_keys=ON")
 
-        event.listen(_engine, "connect", _enable_fk)
+        if url.startswith("sqlite"):
+            event.listen(_engine, "connect", _enable_fk)
 
         _SessionLocal = sessionmaker(bind=_engine, autoflush=False, expire_on_commit=False)
         Base.metadata.create_all(_engine)
+        if url.startswith("sqlite"):
+            _migrate_columns(_engine)
     return _engine
 
 
