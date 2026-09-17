@@ -221,3 +221,26 @@ class LLMRouter:
 @lru_cache
 def get_llm() -> LLMRouter:
     return LLMRouter()
+
+
+def ask_json(system: str, user: str, task: str, temperature: float = 0.2) -> dict:
+    """chat_json + schema 校验：输出不符合 TASK_SCHEMAS[task] 时，把校验错误
+    反馈给模型重试一次；仍失败抛 LLMError，而不是让坏 dict 流进业务层。"""
+    from pydantic import ValidationError
+
+    from .schemas import TASK_SCHEMAS
+
+    schema = TASK_SCHEMAS.get(task)
+    last_err: Exception | None = None
+    for attempt in (1, 2):
+        data = get_llm().chat_json(system, user, temperature=temperature, task=task)
+        if schema is None:
+            return data
+        try:
+            return schema.model_validate(data).model_dump()
+        except ValidationError as e:
+            last_err = e
+            logger.warning("task=%s 第 %d 次输出不符合 schema: %s", task, attempt, e)
+            user = (f"{user}\n\n[上次输出未通过结构校验：{str(e)[:400]}。"
+                    "请严格按 system 约定的 JSON 结构重新输出，不要缺字段]")
+    raise LLMError(f"task={task} 输出连续不符合 schema: {last_err}")

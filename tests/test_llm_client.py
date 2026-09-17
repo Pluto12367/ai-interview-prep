@@ -82,3 +82,51 @@ def test_null_content_raises_llm_error(fake_env):
     except LLMError:
         raised = True
     assert raised, "content=None 必须抛 LLMError"
+
+
+def _patch_router_with(outputs: list[dict], monkeypatch):
+    """把 LLMRouter.chat_json 换成按序返回 outputs 的假实现，模拟真实模型的坏输出。
+    patch 类方法而非 get_llm 本身，避免 conftest teardown 调 cache_clear 时炸掉。"""
+    from app.llm.client import LLMRouter
+
+    state = {"calls": 0}
+
+    def seq_chat_json(self, system, user, temperature=0.2, task=None):
+        out = outputs[min(state["calls"], len(outputs) - 1)]
+        state["calls"] += 1
+        return out
+
+    monkeypatch.setattr(LLMRouter, "chat_json", seq_chat_json)
+    return state
+
+
+def test_ask_json_validates_and_retries_then_succeeds(fake_env, monkeypatch):
+    """坏输出（缺字段）→ 带校验错误重试 → 第二次合法则成功返回规范化 dict。"""
+    from app.llm.client import ask_json
+
+    _patch_router_with([
+        {"topics": []},  # 缺必填且为空，校验失败
+        {"topics": [{"topic": "RAG 检索评估", "from_skill": "RAG", "probability": "high"}]},
+    ], monkeypatch)
+
+    out = ask_json("sys", "user", task="topic_decompose")
+    assert out["topics"][0]["topic"] == "RAG 检索评估"
+
+
+def test_ask_json_raises_after_persistent_bad_output(fake_env, monkeypatch):
+    """连续两次坏输出必须抛 LLMError，而不是让坏 dict 流进业务层。"""
+    import pytest
+
+    from app.llm.client import LLMError, ask_json
+
+    _patch_router_with([{"no_questions": 1}, {"no_questions": 2}], monkeypatch)
+    with pytest.raises(LLMError, match="schema"):
+        ask_json("sys", "user", task="question_gen")
+
+
+def test_ask_json_coerces_scores(fake_env):
+    """grade/overall_score 给成 78.0、"78" 这类形态时收拢为 int。"""
+    from app.llm.schemas import InterviewScore
+
+    out = InterviewScore.model_validate({"overall_score": "78"}).model_dump()
+    assert out["overall_score"] == 78 and isinstance(out["overall_score"], int)
