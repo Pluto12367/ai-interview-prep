@@ -11,7 +11,7 @@ from langgraph.graph import END, START, StateGraph
 from ..config import get_settings
 from ..kb.ingest import sink_qa
 from ..kb.store import get_kb
-from ..llm import get_llm
+from ..llm import ask_json
 from . import prompts
 
 logger = logging.getLogger(__name__)
@@ -49,7 +49,7 @@ def generate_node(state: QuestionState) -> dict:
         user = f"考点：{state['topic']}\n需要出题数量：{state['count']}\n\n知识库片段：\n{ctx}"
     else:
         user = f"考点：{state['topic']}\n需要出题数量：{state['count']}\n\n（无知识库片段，基于专业知识出题）"
-    result = get_llm().chat_json(prompts.QUESTION_GEN_SYSTEM, user, task="question_gen")
+    result = ask_json(prompts.QUESTION_GEN_SYSTEM, user, task="question_gen")
     questions = result.get("questions", [])[: state["count"]]
     return {"questions": questions}
 

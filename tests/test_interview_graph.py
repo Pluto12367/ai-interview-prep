@@ -89,3 +89,61 @@ def test_snapshot_after_finish(fake_env, iv_id):
     assert snap["phase"] == "done"
     assert snap["report"]
     assert len(snap["transcript"]) >= 2, "force_end 不能清空已有对话（回归：空列表覆盖 channel）"
+
+
+def test_answer_recovers_after_mid_loop_failure(fake_env, iv_id, monkeypatch):
+    """回归：作答推进到 judge 时 LLM 全通道失败 → interrupt 已消费、图停在断点。
+    再次作答必须从断点续跑（invoke(None) 语义），已提交回答不丢、会话可继续，
+    而不是永久卡死在「无 pending interrupt」。"""
+    import pytest
+
+    from app.agents import interview_graph as ig
+
+    iv = iv_id
+    ig.start_interview(iv, dict(CTX, max_rounds=3))
+
+    gate = {"fail_once": True}
+    orig = ig._chat_json
+
+    def flaky(system, user, task):
+        if task == "interviewer_judge" and gate["fail_once"]:
+            gate["fail_once"] = False
+            raise RuntimeError("所有 LLM 通道均失败")
+        return orig(system, user, task)
+
+    monkeypatch.setattr(ig, "_chat_json", flaky)
+    with pytest.raises(RuntimeError):
+        ig.answer_interview(iv, "第一次回答")  # pause 已完成、judge 失败
+
+    gate["fail_once"] = False  # 后续恢复正常
+    s = ig.answer_interview(iv, "（重试触发恢复）")
+    assert s["phase"] in ("awaiting", "done"), f"恢复失败，phase={s.get('phase')}"
+    answered = [m["content"] for m in s["transcript"] if m["role"] == "user"]
+    assert "第一次回答" in answered, "断点前已提交的回答不能丢"
+
+
+def test_answer_after_graph_already_finished_returns_state(fake_env, iv_id):
+    """图已跑到 END 后再来一次 answer：返回现有状态而不是抛错（响应丢失/重复提交场景）。"""
+    from app.agents import interview_graph as ig
+
+    iv = iv_id
+    ig.start_interview(iv, dict(CTX, max_rounds=2))
+    for _ in range(5):
+        s = ig.answer_interview(iv, "回答")
+        if s["phase"] == "done":
+            break
+    assert s["phase"] == "done"
+    again = ig.answer_interview(iv, "多余的回答")
+    assert again["phase"] == "done" and again["report"], "重复作答应幂等返回最终状态"
+
+
+def test_delete_interview_thread(fake_env, iv_id):
+    from app.agents import interview_graph as ig
+
+    iv = iv_id
+    ig.start_interview(iv, dict(CTX, max_rounds=3))
+    ig.delete_interview_thread(iv)
+    import pytest
+
+    with pytest.raises(KeyError):
+        ig.interview_snapshot(iv)

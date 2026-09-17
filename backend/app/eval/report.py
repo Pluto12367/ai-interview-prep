@@ -1,5 +1,6 @@
 """评测报告：汇总结果为 Markdown，输出到 eval_reports/。"""
 
+import json
 from datetime import datetime
 from pathlib import Path
 
@@ -37,7 +38,7 @@ def render_suite(name: str, results: list) -> str:
                 lines.append(f"- 规则失败：{f}")
             if raw:
                 lines.append("\n<details><summary>原始输出</summary>\n")
-                lines.append(f"```json\n{__import__('json').dumps(raw, ensure_ascii=False, indent=1)[:2000]}\n```")
+                lines.append(f"```json\n{json.dumps(raw, ensure_ascii=False, indent=1)[:2000]}\n```")
                 lines.append("\n</details>\n")
     return "\n".join(lines) + "\n"
 

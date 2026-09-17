@@ -14,6 +14,7 @@
 import json
 import logging
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -23,7 +24,7 @@ from langgraph.types import Command, interrupt
 
 from ..config import get_settings
 from ..kb.store import get_kb
-from ..llm import LLMError, get_llm
+from ..llm import LLMError, ask_json
 from . import prompts
 
 logger = logging.getLogger(__name__)
@@ -66,7 +67,7 @@ class ScoreState(TypedDict):
 
 def _chat_json(system: str, user: str, task: str) -> dict:
     try:
-        return get_llm().chat_json(system, user, task=task)
+        return ask_json(system, user, task=task)
     except LLMError as e:
         raise RuntimeError(str(e)) from e
 
@@ -137,7 +138,9 @@ def ask_node(state: InterviewState) -> dict:
                         "\n\n".join(context), task="interviewer_ask")
     question = (result.get("question") or "").strip() or f"请谈谈你对 {topic} 的理解。"
     new_transcript = list(transcript) + [{"role": "interviewer", "content": question}]
-    return {"transcript": new_transcript, "question": question, "phase": "awaiting"}
+    # question 不作为独立 state 键返回：InterviewState 没有该 channel，返回了也会被
+    # LangGraph 静默丢弃；最新问题始终取 transcript 最后一条 interviewer 消息
+    return {"transcript": new_transcript, "phase": "awaiting"}
 
 
 def pause_node(state: InterviewState) -> dict:
@@ -214,6 +217,9 @@ def build_interview_graph(checkpointer=None):
 
 _saver = None
 _graph = None
+# SqliteSaver 底层是单条 sqlite 连接，官方要求调用方自行同步；
+# 用一把全局锁串行化所有图操作，同时天然消解「同一面试并发作答」的竞争。
+_graph_lock = threading.RLock()
 
 
 def get_graph():
@@ -221,9 +227,21 @@ def get_graph():
     if _graph is None:
         db_path = Path(get_settings().chroma_dir).parent / "graph.db"
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        _saver = SqliteSaver(sqlite3.connect(str(db_path), check_same_thread=False))
+        conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        # 限制 WAL 高水位，防止长连接下 -wal 文件无限膨胀（实测曾涨到主库 400 倍）
+        conn.execute("PRAGMA journal_size_limit=8388608")  # 8MB
+        _saver = SqliteSaver(conn)
         _graph = build_interview_graph(checkpointer=_saver)
     return _graph
+
+
+def _wal_checkpoint():
+    """主动截断 WAL（面试收尾后调用；此时锁内无并发读写，TRUNCATE 可安全完成）。"""
+    if _saver is not None:
+        try:
+            _saver.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error as e:  # checkpoint 失败不影响业务
+            logger.warning("WAL checkpoint 失败（忽略）: %s", e)
 
 
 def _thread_config(iv_id: int) -> dict:
@@ -258,20 +276,53 @@ def start_interview(iv_id: int, ctx: dict) -> dict:
         "phase": "awaiting",
         "report": None,
     }
-    result = _values(get_graph().invoke(state, _thread_config(iv_id)))
+    with _graph_lock:
+        result = _values(get_graph().invoke(state, _thread_config(iv_id)))
     return result
 
 
 def answer_interview(iv_id: int, content: str, force_end: bool = False) -> dict:
-    """提交候选人作答，推进状态机到下一个问题或结束评分。force_end=True 提前收尾。"""
-    resume_val = FORCE_END if force_end else content
-    result = _values(get_graph().invoke(Command(resume=resume_val), _thread_config(iv_id)))
+    """提交候选人作答，推进状态机到下一个问题或结束评分。force_end=True 提前收尾。
+
+    恢复语义：上一次调用若在 judge/ask/score 节点中途失败（如 LLM 全通道挂掉），
+    interrupt 已被消费、作答已进 transcript，但图停在未完成节点。此时再次作答
+    不再重发 Command(resume=...)（无 pending interrupt 会报错），而是 invoke(None)
+    从断点续跑失败节点——已提交的回答不丢，会话可继续。
+    """
+    cfg = _thread_config(iv_id)
+    with _graph_lock:
+        graph = get_graph()
+        snap = graph.get_state(cfg)
+        if not snap or not getattr(snap, "values", None):
+            raise KeyError(f"会话不存在: {iv_id}")
+        waiting_interrupt = bool(snap.tasks) and any(
+            getattr(t, "interrupts", ()) for t in snap.tasks)
+        if waiting_interrupt:
+            resume_val = FORCE_END if force_end else content
+            result = _values(graph.invoke(Command(resume=resume_val), cfg))
+        elif snap.next:
+            # 断点续跑：上次失败遗留的未完成节点，直接从 checkpoint 继续
+            result = _values(graph.invoke(None, cfg))
+        else:
+            # 图已跑到 END（如上一次调用实际完成但响应丢失），返回现有状态
+            result = snap.values
+        if result.get("phase") == "done":
+            _wal_checkpoint()
     return result
 
 
 def interview_snapshot(iv_id: int) -> dict:
     """从 checkpointer 读当前会话快照（对话全文/逐轮评分/报告）。"""
-    snap = get_graph().get_state(_thread_config(iv_id))
+    with _graph_lock:
+        snap = get_graph().get_state(_thread_config(iv_id))
     if not snap or not getattr(snap, "values", None):
         raise KeyError(f"会话不存在: {iv_id}")
     return snap.values
+
+
+def delete_interview_thread(iv_id: int) -> None:
+    """删除会话在 checkpointer 里的全部状态（面试删除时同步清理，防 graph.db 无限增长）。"""
+    with _graph_lock:
+        get_graph()  # 确保 saver 已初始化
+        _saver.delete_thread(_thread_config(iv_id)["configurable"]["thread_id"])
+        _wal_checkpoint()

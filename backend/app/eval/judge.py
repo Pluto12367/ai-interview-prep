@@ -52,12 +52,13 @@ def _judge(system: str, payload: dict, task: str) -> dict:
     user = json.dumps(payload, ensure_ascii=False)
     try:
         result = _judge_llm().chat_json(system, user, task=task)
+        from ..llm.schemas import EvalJudge
+
+        clean = EvalJudge.model_validate(result).model_dump()
+        return {"scores": clean["scores"], "issues": [str(i) for i in clean["issues"]][:5]}
     except Exception as e:  # noqa: BLE001 judge 失败只丢评分，规则断言仍有效
         logger.warning("judge 调用失败，本条仅保留规则断言: %s", e)
         return {}
-    scores = result.get("scores", {})
-    clean = {k: v for k, v in scores.items() if isinstance(v, (int, float))}
-    return {"scores": clean, "issues": [str(i) for i in result.get("issues", [])][:5]}
 
 
 def judge_prep(jd: str, resume: str, result: dict) -> dict:
