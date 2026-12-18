@@ -297,3 +297,242 @@ def test_plan_rebuild_preserves_mastery_and_reviews(fake_env, sample_resume_pdf,
     base_tasks = [t for t in all_tasks if not t["is_repeat"]]
     assert any(t["mastery"] == "fuzzy" for t in base_tasks), "自评结果应随重排保留"
     assert sum(1 for t in all_tasks if t["is_repeat"]) == 1
+
+
+def _make_repo_dir(root):
+    (root / "backend").mkdir(parents=True)
+    (root / "README.md").write_text("# 示例项目\n\n用于 API 测试的仓库。", encoding="utf-8")
+    (root / "backend" / "main.py").write_text("def main():\n    return 1\n", encoding="utf-8")
+    (root / "backend" / "util.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    (root / ".env").write_text("SECRET_VALUE_SHOULD_NOT_LEAK=1\n", encoding="utf-8")
+    return root
+
+
+def test_repo_api_invalid_path_and_404(fake_env):
+    client = _client(fake_env)
+    assert client.post("/api/repos", json={"path": str(fake_env / "not_exists")}).status_code == 400
+    f = fake_env / "a.txt"
+    f.write_text("x", encoding="utf-8")
+    assert client.post("/api/repos", json={"path": str(f)}).status_code == 400
+    assert client.post("/api/repos", json={"path": ""}).status_code == 400
+    assert client.get("/api/repos").json() == []
+    assert client.get("/api/repos/999999").status_code == 404
+    assert client.get("/api/repos/999999/export").status_code == 404
+    assert client.delete("/api/repos/999999").status_code == 404
+
+
+def test_repo_create_poll_export_delete_flow(fake_env):
+    client = _client(fake_env)
+    repo = _make_repo_dir(fake_env / "demo_repo")
+
+    r = client.post("/api/repos", json={"path": str(repo), "goal": "Agent 岗位项目讲解"})
+    assert r.status_code == 200, r.text
+    rid = r.json()["id"]
+
+    d = {}
+    for _ in range(120):
+        d = client.get(f"/api/repos/{rid}").json()
+        if d["status"] != "running":
+            break
+        time.sleep(0.2)
+    assert d["status"] == "done", d.get("error")
+    assert d["events"], "轮询应能拿到进度事件"
+    assert any(e["node"] == "scan" for e in d["events"])
+    assert any(e["node"] == "interview_cards" for e in d["events"])
+
+    result = d["result"]
+    assert set(result.keys()) == {"meta", "project_map", "key_flow", "decisions", "cards"}
+    assert result["meta"]["files"] >= 3
+    assert result["meta"]["languages"].get("Python", 0) >= 2
+    assert result["project_map"]["modules"]
+    assert result["key_flow"]["steps"]
+    assert result["decisions"]
+    assert result["cards"]
+
+    items = client.get("/api/repos").json()
+    assert len(items) == 1 and items[0]["id"] == rid
+    assert items[0]["status"] == "done"
+    assert items[0]["goal"] == "Agent 岗位项目讲解"
+    assert items[0]["files"] == result["meta"]["files"]
+
+    export = client.get(f"/api/repos/{rid}/export")
+    assert export.status_code == 200
+    text = export.text
+    for heading in ["# 项目面试包", "## 一、项目地图", "## 二、黄金链路",
+                    "## 三、设计决策", "## 四、面经卡片"]:
+        assert heading in text
+    assert "证据" in text
+    assert "SECRET_VALUE_SHOULD_NOT_LEAK" not in text
+
+    r = client.delete(f"/api/repos/{rid}")
+    assert r.status_code == 200
+    assert client.get(f"/api/repos/{rid}").status_code == 404
+    assert client.get("/api/repos").json() == []
+
+
+def test_repo_cleanup_stale_running(fake_env):
+    from app.db import RepoProject, make_session
+    from app.routers import repo as repo_router
+
+    s = make_session()
+    p = RepoProject(path=str(fake_env), name="stale", status="running")
+    s.add(p)
+    s.commit()
+    pid = p.id
+    s.close()
+
+    assert repo_router.cleanup_stale_running() == 1
+    s = make_session()
+    row = s.get(RepoProject, pid)
+    assert row.status == "failed" and "服务重启" in row.error
+    s.close()
+
+
+def test_repo_rejects_outside_allowed_root_and_hides_path(fake_env, tmp_path_factory):
+    client = _client(fake_env)
+    outside = tmp_path_factory.mktemp("outside_repo")
+    (outside / "a.py").write_text("x = 1\n", encoding="utf-8")
+    r = client.post("/api/repos", json={"path": str(outside)})
+    assert r.status_code == 400
+    assert "允许扫描" in r.json()["detail"]
+
+    repo = _make_repo_dir(fake_env / "demo_repo2")
+    rid = client.post("/api/repos", json={"path": str(repo)}).json()["id"]
+    for _ in range(120):
+        d = client.get(f"/api/repos/{rid}").json()
+        if d["status"] != "running":
+            break
+        time.sleep(0.2)
+    assert d["status"] == "done"
+    items = client.get("/api/repos").json()
+    assert "path" not in items[0], "列表不应暴露本机绝对路径"
+    assert "path" not in client.get(f"/api/repos/{rid}").json()
+    export = client.get(f"/api/repos/{rid}/export")
+    assert str(repo) not in export.text
+
+
+def test_api_token_guard(fake_env, monkeypatch):
+    import app.main as m
+    from app.config import get_settings
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("API_TOKEN", "secret-token")
+    get_settings.cache_clear()
+    try:
+        client = TestClient(m.app)
+        assert client.get("/api/analyses").status_code == 401
+        assert client.get("/api/analyses", headers={"X-API-Token": "wrong"}).status_code == 401
+        assert client.get("/api/analyses", headers={"X-API-Token": "secret-token"}).status_code == 200
+        assert client.get("/api/analyses",
+                          headers={"Authorization": "Bearer secret-token"}).status_code == 200
+        assert client.get("/api/analyses?token=secret-token").status_code == 200
+    finally:
+        get_settings.cache_clear()
+
+
+def test_upload_stream_limit_and_sanitized_error(fake_env, monkeypatch):
+    import app.routers.prep as prep_router
+
+    client = _client(fake_env)
+    monkeypatch.setattr(prep_router, "MAX_UPLOAD_BYTES", 1024)
+    r = client.post("/api/resumes",
+                    files={"file": ("a.pdf", b"x" * 2048, "application/pdf")})
+    assert r.status_code == 400 and "10MB" in r.json()["detail"]
+
+    monkeypatch.setattr(prep_router, "MAX_UPLOAD_BYTES", 10 * 1024 * 1024)
+    r = client.post("/api/resumes",
+                    files={"file": ("bad.pdf", b"not a pdf", "application/pdf")})
+    assert r.status_code == 400
+    detail = r.json()["detail"]
+    assert detail == "PDF 解析失败，请确认文件为可提取文本的 PDF"
+    assert "Traceback" not in detail and "pdfplumber" not in detail
+
+
+def test_whitespace_topic_and_answer_length_validation(fake_env):
+    import pytest
+    from app.routers.interview import AnswerBody, StartInterviewBody
+    from app.routers.study import GenQuestionsBody
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        GenQuestionsBody(topic="   ")
+    with pytest.raises(ValidationError):
+        StartInterviewBody(topic=" \t ")
+    with pytest.raises(ValidationError):
+        AnswerBody(answer="x" * 4001)
+
+
+def test_date_validation_and_list_semantics(fake_env, sample_resume_pdf, sample_jd_text):
+    """日期校验统一为严格 YYYY-MM-DD；列表/计划接口对不存在分析返回 404。"""
+    from datetime import date, timedelta
+
+    client = _client(fake_env)
+    assert client.get("/api/analyses/999999/questions").status_code == 404
+    assert client.get("/api/analyses/999999/plan").status_code == 404
+    assert client.get("/api/analyses/999999/interviews").status_code == 404
+
+    with open(sample_resume_pdf, "rb") as f:
+        rid = client.post("/api/resumes",
+                          files={"file": ("r.pdf", f, "application/pdf")}).json()["id"]
+    jid = client.post("/api/jds", json={"content": sample_jd_text}).json()["id"]
+    for bad in ("20260105", "2026-02-30", "2026-W02-1"):
+        r = client.post("/api/analyses",
+                        json={"jd_id": jid, "resume_id": rid, "interview_date": bad})
+        assert r.status_code == 422, f"{bad} 应被拒绝"
+
+    future = (date.today() + timedelta(days=30)).isoformat()
+    aid = client.post("/api/analyses",
+                      json={"jd_id": jid, "resume_id": rid,
+                            "interview_date": future}).json()["id"]
+    for _ in range(120):
+        d = client.get(f"/api/analyses/{aid}").json()
+        if d["status"] != "running":
+            break
+        time.sleep(0.2)
+    assert d["status"] == "done", d.get("error")
+    topic = d["result"]["alignments"][0]["topic"]
+    client.post(f"/api/analyses/{aid}/questions", json={"topic": topic, "count": 2})
+    for bad in ("20260105", "2026-02-30"):
+        r = client.post("/api/plan",
+                        json={"analysis_id": aid, "days": 2, "interview_date": bad})
+        assert r.status_code == 422, f"{bad} 应被拒绝"
+
+
+def test_known_cancels_pending_reviews_and_rebuild_keeps_progress(
+        fake_env, sample_resume_pdf, sample_jd_text):
+    """自评「会」撤销未来未完成复习；重排时已复习过的题只排下一间隔。"""
+    from datetime import date, timedelta
+
+    client, aid, topic = _prep_done_client(fake_env, sample_resume_pdf, sample_jd_text)
+    client.post(f"/api/analyses/{aid}/questions", json={"topic": topic, "count": 2})
+    client.post("/api/plan", json={"analysis_id": aid, "days": 1})
+    plan = client.get(f"/api/analyses/{aid}/plan").json()
+    t0, t1 = plan[0]["tasks"][0], plan[0]["tasks"][1]
+    base = date.fromisoformat(t0["date"])
+
+    # 不会 → 1/3/7；再自评「会」→ 撤销全部未来未完成复习
+    r = client.post(f"/api/tasks/{t0['task_id']}/mastery", json={"mastery": "unknown"})
+    assert len(r.json()["scheduled_reviews"]) == 3
+    r = client.post(f"/api/tasks/{t0['task_id']}/mastery", json={"mastery": "known"})
+    assert sorted(r.json()["cancelled_reviews"]) == [
+        (base + timedelta(days=d)).isoformat() for d in (1, 3, 7)]
+    plan = client.get(f"/api/analyses/{aid}/plan").json()
+    assert not any(t["is_repeat"] for day in plan for t in day["tasks"])
+
+    # 第二题：不会 → 在 +1 复习上再评不会（只排 +3）→ 重排仍按下一间隔，不重铺 1/3/7
+    client.post(f"/api/tasks/{t1['task_id']}/mastery", json={"mastery": "unknown"})
+    plan = client.get(f"/api/analyses/{aid}/plan").json()
+    d1 = next(t for day in plan for t in day["tasks"]
+              if t["is_repeat"] and t["date"] == (base + timedelta(days=1)).isoformat())
+    r = client.post(f"/api/tasks/{d1['task_id']}/mastery", json={"mastery": "unknown"})
+    assert r.json()["scheduled_reviews"] == [(base + timedelta(days=4)).isoformat()]
+
+    r = client.post("/api/plan", json={"analysis_id": aid, "days": 2})
+    assert r.status_code == 200
+    assert r.json()["review_tasks"] == 1, "已复习过的题重排只排下一个间隔"
+    plan = client.get(f"/api/analyses/{aid}/plan").json()
+    all_tasks = [t for day in plan for t in day["tasks"]]
+    assert sum(1 for t in all_tasks if t["is_repeat"]) == 1
+    base_tasks = [t for t in all_tasks if not t["is_repeat"]]
+    assert all(t["done"] for t in base_tasks), "重排后已自评完成的题保持 done"
+    assert any(t["mastery"] == "unknown" for t in base_tasks)

@@ -23,8 +23,13 @@ def fake_env(tmp_path, monkeypatch):
     monkeypatch.setenv("EMBEDDING_PROVIDER", "fake")
     monkeypatch.setenv("CHROMA_DIR", (tmp_path / "chroma").as_posix())
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{(tmp_path / 'test.db').as_posix()}")
+    monkeypatch.setenv("REPO_ALLOWED_ROOTS", tmp_path.as_posix())
     monkeypatch.setenv("RAG_HIT_THRESHOLD", "0.08")
     monkeypatch.setenv("FAKE_LLM", "0")
+    monkeypatch.setenv("API_TOKEN", "")
+    # 隔离真实密钥：避免测试意外打到真实 API（需要真实通道的用例自行 monkeypatch）
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "")
+    monkeypatch.setenv("GLM_API_KEY", "")
     monkeypatch.delenv("EVAL_JUDGE_PROVIDER", raising=False)
 
     _reset_state()
@@ -39,14 +44,22 @@ def _reset_state():
     from app.kb.store import get_kb
     from app.llm.client import get_llm
     from app.routers import prep as prep_router
+    from app.routers import repo as repo_router
 
     get_settings.cache_clear()
     get_llm.cache_clear()
     get_kb.cache_clear()
     _reset_engines()
+    if ig._saver is not None:
+        try:
+            ig._saver.conn.close()
+        except Exception:
+            pass
     ig._graph = None
     ig._saver = None
-    prep_router._jobs.clear()
+    ig._thread_locks.clear()
+    prep_router._tasks.clear()
+    repo_router._tasks.clear()
 
 
 @pytest.fixture
@@ -65,5 +78,5 @@ def sample_resume_pdf():
 @pytest.fixture
 def sample_jd_text():
     text = (Path(__file__).resolve().parent.parent / "samples" / "sample_jd.md").read_text(encoding="utf-8")
-    return "\n".join(l for l in text.splitlines()
-                     if not l.startswith("#") and not l.startswith(">") and l.strip())
+    return "\n".join(line for line in text.splitlines()
+                     if not line.startswith("#") and not line.startswith(">") and line.strip())

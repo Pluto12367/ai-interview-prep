@@ -27,6 +27,26 @@ def test_script_tags_balanced():
     )
 
 
+def test_frontend_poll_guard_and_token_support():
+    html = INDEX.read_text(encoding="utf-8")
+    assert "startPrepPoll" in html and "prepPollSeq" in html, "轮询需有序号取消机制"
+    assert "X-API-Token" in html, "前端需支持访问令牌"
+    assert "apiUrl(" in html, "导出链接需支持附带令牌"
+
+
+def test_frontend_xss_escaping_and_single_status_map():
+    """用户可控内容渲染前必须经过 esc；状态映射在前端只定义一份。"""
+    html = INDEX.read_text(encoding="utf-8")
+    assert 'const esc = s => String(s ?? "").replace(/[&<>"\']/g' in html
+    assert html.count("const STATUS_TEXT =") == 1
+    assert html.count("const STATUS_ICON =") == 1
+    assert html.count("const JOB_ICON =") == 1
+    assert html.count("const IV_STATUS_TEXT =") == 1
+    for expr in ("esc(e.message)", "esc(a.topic)", "esc(v.topic)",
+                 "esc(c.question)", "esc(q.question)", "escText("):
+        assert expr in html, f"缺少转义渲染：{expr}"
+
+
 def test_inline_script_syntax_valid():
     html = INDEX.read_text(encoding="utf-8")
     m = re.search(r"<script>([\s\S]*?)</script>", html)

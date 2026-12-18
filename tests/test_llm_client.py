@@ -12,7 +12,6 @@ def test_fake_dispatch_by_task(fake_env):
 def test_fake_unknown_task_raises(fake_env):
     """task 缺失或未知必须报错，而不是静默返回 {}（防 prompt 标记漂移后联调静默失效）。"""
     import pytest
-
     from app.llm.client import FakeClient, LLMError
 
     with pytest.raises(LLMError):
@@ -21,18 +20,52 @@ def test_fake_unknown_task_raises(fake_env):
         FakeClient().chat_json("sys", "user")  # 不传 task
 
 
-def test_router_falls_back_when_primary_unconfigured(fake_env, monkeypatch):
-    """主模型未配 Key → 自动降级备用通道，返回有效结果。"""
+def test_fake_fallback_is_refused_for_real_primary(fake_env, monkeypatch):
+    """回归：主通道真实模型未配 Key 时，禁止静默降级到 fake 返回假数据。"""
+    import pytest
+
     monkeypatch.setenv("LLM_PROVIDER", "deepseek")  # 无 Key
     monkeypatch.setenv("LLM_FALLBACK_PROVIDER", "fake")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "")
     from app.config import get_settings
-    from app.llm.client import get_llm
+    from app.llm.client import LLMError, get_llm
 
     get_settings.cache_clear()
     get_llm.cache_clear()
     try:
+        with pytest.raises(LLMError):
+            get_llm().chat_json("sys", "user", task="jd_parse")
+    finally:
+        get_settings.cache_clear()
+        get_llm.cache_clear()
+
+
+def test_router_falls_back_to_real_backup(fake_env, monkeypatch):
+    """主模型未配 Key 时可降级到另一个真实通道（用 fake 模拟真实备用通道的返回）。"""
+    from app.config import get_settings
+    from app.llm.client import FakeClient, get_llm
+
+    monkeypatch.setenv("LLM_PROVIDER", "deepseek")
+    monkeypatch.setenv("LLM_FALLBACK_PROVIDER", "glm")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "")
+    monkeypatch.setenv("GLM_API_KEY", "sk-test")
+    monkeypatch.setattr(FakeClient, "_fake_jd_parse", lambda self, user: {"position": "备用通道"})
+    # 让备用 glm 客户端走 FakeClient 逻辑（不发起真实网络请求）
+    import app.llm.client as client_mod
+
+    orig_build = client_mod._build_client
+
+    def _build(provider, settings):
+        if provider == "glm":
+            return FakeClient()
+        return orig_build(provider, settings)
+
+    monkeypatch.setattr(client_mod, "_build_client", _build)
+    get_settings.cache_clear()
+    get_llm.cache_clear()
+    try:
         out = get_llm().chat_json("sys", "user", task="jd_parse")
-        assert out["position"]
+        assert out["position"] == "备用通道"
     finally:
         get_settings.cache_clear()
         get_llm.cache_clear()
@@ -116,7 +149,6 @@ def test_ask_json_validates_and_retries_then_succeeds(fake_env, monkeypatch):
 def test_ask_json_raises_after_persistent_bad_output(fake_env, monkeypatch):
     """连续两次坏输出必须抛 LLMError，而不是让坏 dict 流进业务层。"""
     import pytest
-
     from app.llm.client import LLMError, ask_json
 
     _patch_router_with([{"no_questions": 1}, {"no_questions": 2}], monkeypatch)
@@ -130,3 +162,16 @@ def test_ask_json_coerces_scores(fake_env):
 
     out = InterviewScore.model_validate({"overall_score": "78"}).model_dump()
     assert out["overall_score"] == 78 and isinstance(out["overall_score"], int)
+
+
+def test_interview_score_requires_range(fake_env):
+    import pytest
+    from app.llm.schemas import InterviewScore
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        InterviewScore.model_validate({})
+    with pytest.raises(ValidationError):
+        InterviewScore.model_validate({"overall_score": 999})
+    with pytest.raises(ValidationError):
+        InterviewScore.model_validate({"overall_score": -1})

@@ -38,3 +38,23 @@ def test_report_written(fake_env, tmp_path, monkeypatch):
     assert "# 评测报告" in content
     assert "| 用例 |" in content, "必须有结果表格"
     assert results[0][0].case_id in content
+
+
+def test_judge_failure_returns_empty_scores(fake_env, monkeypatch):
+    """judge 调用失败或输出 schema 非法时只丢弃评分，不影响规则断言链路。"""
+    from app.eval import judge
+
+    class Boom:
+        def chat_json(self, *args, **kwargs):
+            raise RuntimeError("llm down")
+
+    monkeypatch.setattr(judge, "_judge_llm", lambda: Boom())
+    assert judge.judge_prep("jd", "resume", {"topics": [], "alignments": []}) == {}
+    assert judge.judge_question("topic", False, [], []) == {}
+
+    class BadSchema:
+        def chat_json(self, *args, **kwargs):
+            return {"scores": "not-a-dict"}
+
+    monkeypatch.setattr(judge, "_judge_llm", lambda: BadSchema())
+    assert judge.judge_prep("jd", "resume", {"topics": [], "alignments": []}) == {}
