@@ -1,6 +1,6 @@
 r"""包一验收冒烟：fake LLM 全链路 + 参数校验。运行（Windows，两个终端）：
   cd backend
-  LLM_PROVIDER=fake LLM_FALLBACK_PROVIDER=fake EMBEDDING_PROVIDER=fake \
+  LLM_PROVIDER=fake LLM_FALLBACK_PROVIDER= EMBEDDING_PROVIDER=fake \
   CHROMA_DIR=./data/chroma_fake RAG_HIT_THRESHOLD=0.08 \
   ..\.venv\Scripts\python -m uvicorn app.main:app --port 8001
   ..\.venv\Scripts\python ..\scripts\smoke_test.py
@@ -12,6 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "backend"))
 import httpx
+
 BASE = os.environ.get("SMOKE_BASE", "http://127.0.0.1:8001")
 ROOT = Path(__file__).resolve().parent.parent
 ok_count = 0
@@ -33,7 +34,7 @@ rid = r.json()["id"]
 
 # 2. JD 创建 + 校验
 jd_text = (ROOT / "samples" / "sample_jd.md").read_text(encoding="utf-8")
-jd_text = "\n".join(l for l in jd_text.splitlines() if not l.startswith("#") and not l.startswith(">") and l.strip())
+jd_text = "\n".join(line for line in jd_text.splitlines() if not line.startswith("#") and not line.startswith(">") and line.strip())
 r = httpx.post(f"{BASE}/api/jds", json={"content": jd_text}, timeout=30)
 check("创建JD", r.status_code == 200, r.text)
 jid = r.json()["id"]

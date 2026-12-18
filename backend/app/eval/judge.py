@@ -7,8 +7,7 @@ judge 与被评链路共用 LLMRouter；建议 .env 里被评模型与 judge 模
 import json
 import logging
 
-from ..agents import prompts
-from ..llm import LLMError, get_llm
+from ..llm import get_llm
 
 logger = logging.getLogger(__name__)
 

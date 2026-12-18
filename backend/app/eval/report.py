@@ -47,7 +47,7 @@ def write_report(suites: dict[str, list]) -> Path:
     """suites: {suite_name: [(CaseResult, raw), ...]}，写文件并返回路径。"""
     now = datetime.now()
     lines = [f"# 评测报告 · {now.strftime('%Y-%m-%d %H:%M')}",
-             f"> 生成自 AI 面试小助手评测集 · 规则断言 + LLM-as-judge", ""]
+             "> 生成自 AI 面试小助手评测集 · 规则断言 + LLM-as-judge", ""]
     for name, results in suites.items():
         passed = sum(1 for r, _ in results if r.passed)
         lines.append(f"- **{name}**: {passed}/{len(results)} 通过")

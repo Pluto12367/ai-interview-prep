@@ -3,12 +3,15 @@
 embedding 走 GLM embedding-3（中文效果好、按千次几分钱）；fake 模式用
 确定性哈希向量，供无 Key 联调。所有向量由本层计算后传给 Chroma，
 不依赖 Chroma 自带的默认嵌入模型（避免首次联网下载 ONNX）。
+embedding 失败（配额耗尽/限流/网络/鉴权）会触发熔断并抛出 KBUnavailable，
+调用方据此降级为 AI 自由生成并向前端透出 warning，不再静默重试放大。
 """
 
 import hashlib
 import logging
 import math
 import re
+import time
 from functools import lru_cache
 from pathlib import Path
 
@@ -21,6 +24,22 @@ logger = logging.getLogger(__name__)
 FAKE_DIM = 384
 # GLM embedding 单次批量上限，ingest 大目录时分批调用，避免整批失败
 EMBED_BATCH_SIZE = 32
+_EMBED_TIMEOUT_SECONDS = 30
+_BREAKER_QUOTA_SECONDS = 300
+_BREAKER_OTHER_SECONDS = 60
+
+
+class KBUnavailable(RuntimeError):
+    """embedding 服务不可用（熔断中/配额耗尽/网络失败）。"""
+
+
+@lru_cache
+def _openai_embed_client(api_key: str, base_url: str):
+    """embedding 专用客户端：失败不重试（由熔断器统一处理，避免重试放大）。"""
+    from openai import OpenAI
+
+    return OpenAI(api_key=api_key, base_url=base_url,
+                  timeout=_EMBED_TIMEOUT_SECONDS, max_retries=0)
 
 
 def _fake_embed(text: str) -> list[float]:
@@ -38,6 +57,21 @@ def _fake_embed(text: str) -> list[float]:
 class Embedder:
     def __init__(self, settings=None):
         self._settings = settings or get_settings()
+        self._breaker_until = 0.0
+        self._breaker_reason = ""
+
+    @staticmethod
+    def _is_quota_error(err: Exception) -> bool:
+        text = str(err).lower()
+        return any(k in text for k in (
+            "429", "quota", "rate limit", "insufficient", "余额", "配额", "1113",
+        ))
+
+    def _open_breaker(self, err: Exception) -> None:
+        seconds = _BREAKER_QUOTA_SECONDS if self._is_quota_error(err) else _BREAKER_OTHER_SECONDS
+        self._breaker_until = time.monotonic() + seconds
+        self._breaker_reason = str(err)[:200]
+        logger.warning("embedding 失败，熔断 %d 秒: %s", seconds, self._breaker_reason)
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:
@@ -45,19 +79,24 @@ class Embedder:
         if self._settings.embedding_provider == "fake":
             return [_fake_embed(t) for t in texts]
         if self._settings.embedding_provider == "glm":
-            from openai import OpenAI
-
-            from ..llm.client import LLMError, _openai_client
+            from ..llm.client import LLMError
 
             if not self._settings.glm_api_key:
                 raise LLMError("GLM_API_KEY 未配置，embedding 无法调用")
-            client = _openai_client(self._settings.glm_api_key, self._settings.glm_base_url)
+            if time.monotonic() < self._breaker_until:
+                raise KBUnavailable(f"embedding 服务熔断中：{self._breaker_reason}")
+            client = _openai_embed_client(self._settings.glm_api_key,
+                                          self._settings.glm_base_url)
             vectors: list[list[float]] = []
-            for i in range(0, len(texts), EMBED_BATCH_SIZE):
-                resp = client.embeddings.create(
-                    model=self._settings.glm_embedding_model,
-                    input=texts[i:i + EMBED_BATCH_SIZE])
-                vectors.extend(item.embedding for item in resp.data)
+            try:
+                for i in range(0, len(texts), EMBED_BATCH_SIZE):
+                    resp = client.embeddings.create(
+                        model=self._settings.glm_embedding_model,
+                        input=texts[i:i + EMBED_BATCH_SIZE])
+                    vectors.extend(item.embedding for item in resp.data)
+            except Exception as e:  # noqa: BLE001 配额/网络/鉴权失败统一熔断，失败要快
+                self._open_breaker(e)
+                raise KBUnavailable(f"embedding 服务不可用: {e}") from e
             if len(vectors) != len(texts):
                 raise LLMError(f"embedding 返回数量不匹配：请求 {len(texts)}，返回 {len(vectors)}")
             return vectors
@@ -93,10 +132,11 @@ class KBStore:
 
     def query(self, text: str, k: int | None = None) -> list[dict]:
         k = k or self._settings.rag_top_k
-        if self._col.count() == 0:
+        n = self._col.count()
+        if n == 0:
             return []
         emb = self._embedder.embed([text])[0]
-        res = self._col.query(query_embeddings=[emb], n_results=min(k, self._col.count()))
+        res = self._col.query(query_embeddings=[emb], n_results=min(k, n))
         hits = []
         for doc, meta, dist in zip(res["documents"][0], res["metadatas"][0], res["distances"][0]):
             hits.append({"text": doc, "metadata": meta, "score": 1.0 - dist})
