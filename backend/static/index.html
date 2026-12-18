@@ -79,6 +79,17 @@
   .hist-row .h-title { font-weight: bold; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .hist-row .h-meta { font-size: 12px; color: #636e72; margin-top: 2px; }
   .hist-row .btn-sm { flex-shrink: 0; }
+  /* 页签 + 项目深挖 */
+  .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+  .tab-btn { margin-top: 0; background: #fff; color: #0984e3; border: 1px solid #0984e3; padding: 8px 16px; }
+  .tab-btn.active { background: #0984e3; color: #fff; }
+  .repo-meta { font-size: 12px; color: #636e72; margin: 6px 0 10px; }
+  .repo-ev { font-size: 11.5px; color: #636e72; margin-top: 4px; word-break: break-all; }
+  .repo-ev .unverified { color: #d63031; font-weight: bold; }
+  .repo-card { border-left: 4px solid #0984e3; padding: 10px 14px; margin-bottom: 10px; background: #fafafa; border-radius: 0 6px 6px 0; }
+  .repo-card .rc-head { font-weight: bold; font-size: 14px; }
+  .repo-card .rc-body { font-size: 13px; line-height: 1.7; margin-top: 4px; }
+  .repo-sec { font-size: 14px; color: #0984e3; margin: 14px 0 8px; }
 </style>
 </head>
 <body>
@@ -86,6 +97,12 @@
   <h1>🎯 AI 面试小助手</h1>
   <div class="sub">JD + 简历 → 考点清单 → 出题 → 学习计划 · <span id="kbInfo"></span></div>
 
+  <div class="tabs">
+    <button class="tab-btn active" data-tab="prep">📘 备考</button>
+    <button class="tab-btn" data-tab="repo">🔍 项目深挖</button>
+  </div>
+
+  <div id="prepPane">
   <div class="card" id="histCard">
     <h2>📚 历史备考记录 <button class="btn-sm" id="histRefresh">刷新</button></h2>
     <div id="histList" class="t-meta">加载中…</div>
@@ -139,11 +156,74 @@
     </div>
     <div id="planList"></div>
   </div>
+  </div>
+
+  <div id="repoPane" class="hidden">
+    <div class="card">
+      <h2>1. 输入本地 Git 仓库路径</h2>
+      <label>仓库路径（本机已存在的目录）</label>
+      <input type="text" id="repoPath" placeholder="如：E:\\your-project">
+      <label>目标方向（可选）</label>
+      <input type="text" id="repoGoal" placeholder="如：Agent 开发工程师 / 通用技术面试讲解">
+      <button id="btnRepoRun">开始项目深挖</button>
+      <div id="repoEvents" style="font-size:13px;color:#636e72;line-height:1.9;min-height:24px;margin-top:8px;"></div>
+    </div>
+    <div class="card">
+      <h2>📚 项目分析历史 <button class="btn-sm" id="repoHistRefresh">刷新</button></h2>
+      <div id="repoHistList" class="t-meta">加载中…</div>
+    </div>
+    <div class="card hidden" id="repoResultCard">
+      <h2>🧭 项目面试包</h2>
+      <div id="repoResult"></div>
+      <div class="actions">
+        <button id="btnRepoExport" class="ghost">⬇️ 导出面试包 Markdown</button>
+      </div>
+    </div>
+  </div>
 </div>
 
 <script>
 const $ = id => document.getElementById(id);
-let resumeId = null, analysisId = null, result = null, iv = null;
+/* 可选访问令牌：URL ?token=xxx 自动保存到 localStorage，所有 /api 请求带 X-API-Token */
+const API_TOKEN = (() => {
+  try {
+    const fromUrl = new URLSearchParams(location.search).get("token");
+    if (fromUrl) {
+      localStorage.setItem("api_token", fromUrl);
+      try {
+        const u = new URL(location.href);
+        u.searchParams.delete("token");
+        history.replaceState(null, "", u.pathname + u.search + u.hash);
+      } catch {}
+      return fromUrl;
+    }
+    return localStorage.getItem("api_token") || "";
+  } catch { return ""; }
+})();
+const nativeFetch = window.fetch.bind(window);
+window.fetch = (url, opts = {}) => {
+  const u = String(url);
+  if (API_TOKEN && u.startsWith("/api/")) {
+    const headers = new Headers(opts.headers || {});
+    headers.set("X-API-Token", API_TOKEN);
+    opts = { ...opts, headers };
+  }
+  return nativeFetch(url, opts);
+};
+function apiUrl(path) {
+  if (!API_TOKEN) return path;
+  return path + (path.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(API_TOKEN);
+}
+let resumeId = null, analysisId = null, result = null, iv = null, repoId = null;
+let repoBusy = false, repoPollSeq = 0;
+let prepPollSeq = 0, prepPollTimer = null;
+
+/* 状态展示映射：前端只在此处定义一份（与后端 app/constants.py 的键保持一致） */
+const STATUS_TEXT = { covered: "✅ 已覆盖", partial: "⚠️ 需补强", gap: "❌ 盲区" };
+const STATUS_ICON = { covered: "✅", partial: "⚠️", gap: "❌" };
+const JOB_ICON = { done: "✅", failed: "❌", running: "⏳", pending: "⏳" };
+const IV_STATUS_TEXT = { finished: "✅ 已结束", failed: "💥 失败", active: "⏳ 进行中" };
+const MASTERY_TEXT = { known: "会", fuzzy: "模糊", unknown: "不会" };
 
 /* ===== 工具 ===== */
 const esc = s => String(s ?? "").replace(/[&<>"']/g,
@@ -216,21 +296,36 @@ $("btnRun").addEventListener("click", async () => {
     const a = await aR.json();
     analysisId = a.id;
     store.save();
-    poll(a.id);
+    startPrepPoll(a.id);
   } catch (err) {
     $("events").textContent = `❌ 网络错误：${err.message}`;
   } finally { refresh(); }
 });
 
-async function poll(id) {
+function startPrepPoll(id) {
+  prepPollSeq += 1;
+  const seq = prepPollSeq;
+  if (prepPollTimer) { clearTimeout(prepPollTimer); prepPollTimer = null; }
+  poll(id, seq);
+}
+
+async function poll(id, seq) {
+  if (seq !== prepPollSeq) return;
   let r, d;
   try { r = await fetch(`/api/analyses/${id}`); } catch (e) {
-    $("events").textContent = `❌ 网络错误：${e.message}`; return;
+    if (seq === prepPollSeq) $("events").textContent = `❌ 网络错误：${e.message}`;
+    return;
   }
+  if (seq !== prepPollSeq) return;
   if (!r.ok) { $("events").textContent = `❌ 查询分析失败：${await apiErr(r)}`; refresh(); return; }
   d = await r.json();
+  if (seq !== prepPollSeq) return;
   $("events").innerHTML = d.events.map(e => `▸ ${esc(e.message)}`).join("<br>");
-  if (d.status === "running") { setTimeout(() => poll(id), 1200); return; }
+  if (d.status === "running") {
+    // 页面不可见时降频轮询，避免后台标签页全速请求
+    prepPollTimer = setTimeout(() => poll(id, seq), document.hidden ? 5000 : 1200);
+    return;
+  }
   if (d.status === "failed") { $("events").innerHTML += `<br>❌ 分析失败：${esc(d.error || "")}`; refresh(); return; }
   result = d.result;
   render(result);
@@ -244,11 +339,10 @@ const badge = p => `<span class="badge ${esc(p)}">${p === "high" ? "高频" : p 
 
 function render(r) {
   $("posName").textContent = r.position || "未知岗位";
-  const statusText = { covered: "✅ 已覆盖", partial: "⚠️ 需补强", gap: "❌ 盲区" };
   $("topics").innerHTML = (r.alignments || []).map(a => `
     <div class="topic ${esc(a.status)}">
       <div class="t-head">${esc(a.topic)}${badge(a.probability)}</div>
-      <div class="t-meta">${statusText[a.status] || esc(a.status)}</div>
+      <div class="t-meta">${STATUS_TEXT[a.status] || esc(a.status)}</div>
       <div class="t-body">依据：${esc(a.evidence)}${a.suggestion ? `<br>建议：${esc(a.suggestion)}` : ""}</div>
     </div>`).join("");
   $("resultCard").classList.remove("hidden");
@@ -257,7 +351,7 @@ function render(r) {
 /* ===== 出题 ===== */
 $("btnGen").addEventListener("click", async () => {
   $("btnGen").disabled = true;
-  let failed = 0;
+  let failed = 0, warned = 0;
   try {
     const targets = (result.alignments || []).filter(a => a.status !== "covered").map(a => a.topic);
     if (!targets.length) { $("genProgress").textContent = "没有盲区/需补强考点 🎉"; return; }
@@ -269,14 +363,18 @@ $("btnGen").addEventListener("click", async () => {
           body: JSON.stringify({ topic: targets[i], count: 2 })
         });
         if (!r.ok) throw new Error(await apiErr(r));
+        const d = await r.json().catch(() => null);
+        if (d && d.warning) warned += 1;
       } catch (e) {
         failed += 1;  // 单个考点失败不中断整批
         console.warn("考点出题失败:", targets[i], e);
       }
     }
-    $("genProgress").textContent = failed
+    let msg = failed
       ? `⚠️ 完成，${failed}/${targets.length} 个考点失败（可重试）`
       : `✅ 已为 ${targets.length} 个考点生成题目`;
+    if (warned) msg += `（${warned} 个考点知识库不可用，已改为 AI 自由生成）`;
+    $("genProgress").textContent = msg;
   } finally {
     $("btnGen").disabled = false;
     if (analysisId) showQuestions();
@@ -284,9 +382,11 @@ $("btnGen").addEventListener("click", async () => {
 });
 
 async function showQuestions() {
-  const r = await fetch(`/api/analyses/${analysisId}/questions`);
-  if (!r.ok) return;
+  const id = analysisId;
+  const r = await fetch(`/api/analyses/${id}/questions`);
+  if (!r.ok || analysisId !== id) return;
   const qs = await r.json();
+  if (analysisId !== id || !result) return;
   const byTopic = {};
   qs.forEach(q => (byTopic[q.topic] = byTopic[q.topic] || []).push(q));
   $("topics").innerHTML = (result.alignments || []).map(a => {
@@ -295,7 +395,7 @@ async function showQuestions() {
         <div class="q">${esc(q.question)}<span class="tag ${q.source === "rag" ? "rag" : ""}">${q.source === "rag" ? "RAG·知识库" : "AI生成"}</span></div>
         <details><summary>参考答案</summary><div class="a">${esc(q.reference_answer)}</div></details>
       </div>`).join("");
-    const meta = { covered: "✅", partial: "⚠️", gap: "❌" }[a.status] || "";
+    const meta = STATUS_ICON[a.status] || "";
     return `
       <div class="topic ${esc(a.status)}">
         <div class="t-head">${esc(a.topic)}${badge(a.probability)}</div>
@@ -347,7 +447,7 @@ async function makePlan() {
     <div class="daybox">
       <div class="d-head">Day ${day.day + 1} · ${esc(day.date)}</div>
       ${day.tasks.map(t => {
-        const mBtn = m => `<button class="m-btn ${t.mastery === m ? "active" : ""}" data-task-id="${t.task_id}" data-m="${m}">${{known: "会", fuzzy: "模糊", unknown: "不会"}[m]}</button>`;
+        const mBtn = m => `<button class="m-btn ${t.mastery === m ? "active" : ""}" data-task-id="${t.task_id}" data-m="${m}">${MASTERY_TEXT[m]}</button>`;
         return `
         <div class="task ${t.done ? "done" : ""}">
           <input type="checkbox" data-task-id="${t.task_id}" ${t.done ? "checked" : ""}>
@@ -382,7 +482,7 @@ $("planList").addEventListener("click", async e => {
 });
 
 $("btnExport").addEventListener("click", () => {
-  window.open(`/api/analyses/${analysisId}/export`, "_blank");
+  if (analysisId) window.open(apiUrl(`/api/analyses/${analysisId}/export`), "_blank");
 });
 
 $("btnReset").addEventListener("click", () => { store.clear(); location.reload(); });
@@ -519,7 +619,7 @@ async function loadHistory() {
     if (!items.length) { $("histList").textContent = "还没有记录，完成一次分析后会出现在这里"; return; }
     $("histList").innerHTML = items.map(a => {
       const title = a.position || a.jd_title || `分析 #${a.id}`;
-      const st = { done: "✅", failed: "❌", running: "⏳", pending: "⏳" }[a.status] || esc(a.status);
+      const st = JOB_ICON[a.status] || esc(a.status);
       return `<div class="hist-row">
         <div class="h-main">
           <div class="h-title">#${a.id} ${esc(title)}${a.company ? ` · ${esc(a.company)}` : ""}</div>
@@ -538,7 +638,7 @@ async function loadAnalysis(id) {
   if (d.status === "running" || d.status === "pending") {
     analysisId = id; store.save();
     $("events").textContent = `已接上分析 #${id} 的进度…`;
-    poll(id);
+    startPrepPoll(id);
     $("events").scrollIntoView({ behavior: "smooth" });
     return;
   }
@@ -570,7 +670,7 @@ async function loadInterviewHistory() {
     const items = await r.json();
     box.classList.toggle("hidden", false);
     $("ivHistoryList").innerHTML = items.length ? items.map(v => {
-      const st = v.status === "finished" ? "✅ 已结束" : v.status === "failed" ? "💥 失败" : "⏳ 进行中";
+      const st = IV_STATUS_TEXT[v.status] || esc(v.status);
       const score = v.overall != null ? ` · 总分 ${v.overall}` : "";
       return `<div class="hist-row">
         <div class="h-main">
@@ -607,15 +707,197 @@ $("ivHistoryList").addEventListener("click", async e => {
   if (btn) reviewInterview(parseInt(btn.dataset.id, 10), btn.dataset.topic);
 });
 
+/* ===== 页签切换 ===== */
+document.querySelectorAll(".tab-btn").forEach(btn => btn.addEventListener("click", () => {
+  document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b === btn));
+  const tab = btn.dataset.tab;
+  $("prepPane").classList.toggle("hidden", tab !== "prep");
+  $("repoPane").classList.toggle("hidden", tab !== "repo");
+}));
+
+/* ===== 项目深挖 ===== */
+function setRepoBusy(b) {
+  repoBusy = b;
+  $("btnRepoRun").disabled = b;
+}
+
+$("btnRepoRun").addEventListener("click", async () => {
+  if (repoBusy) return;  // 防止重复点击产生多个并发深挖任务
+  const path = $("repoPath").value.trim();
+  if (!path) { $("repoEvents").textContent = "请输入本地仓库路径"; return; }
+  setRepoBusy(true);
+  const seq = ++repoPollSeq;
+  $("repoEvents").textContent = "⏳ 正在创建项目分析任务…";
+  $("repoResultCard").classList.add("hidden");
+  try {
+    const r = await fetch("/api/repos", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, goal: $("repoGoal").value.trim() })
+    });
+    if (!r.ok) { $("repoEvents").textContent = `❌ 创建失败：${await apiErr(r)}`; setRepoBusy(false); return; }
+    const d = await r.json();
+    repoId = d.id;
+    repoPoll(d.id, seq);
+  } catch (err) {
+    $("repoEvents").textContent = `❌ 网络错误：${err.message}`;
+    setRepoBusy(false);
+  }
+});
+
+async function repoPoll(id, seq) {
+  if (seq !== repoPollSeq) return;
+  let r, d;
+  try { r = await fetch(`/api/repos/${id}`); } catch (e) {
+    $("repoEvents").textContent = `❌ 网络错误：${e.message}`;
+    setRepoBusy(false); return;
+  }
+  if (!r.ok) {
+    $("repoEvents").textContent = `❌ 查询失败：${await apiErr(r)}`;
+    setRepoBusy(false); return;
+  }
+  d = await r.json();
+  if (seq !== repoPollSeq) return;
+  $("repoEvents").innerHTML = (d.events || []).map(e => `▸ ${esc(e.message)}`).join("<br>");
+  if (d.status === "running" || d.status === "pending") {
+    $("repoEvents").innerHTML += `<br>⏳ 分析中，请耐心等待（已完成 ${(d.events || []).length} 条进度）…`;
+    setTimeout(() => repoPoll(id, seq), 1200); return;
+  }
+  setRepoBusy(false);
+  if (d.status === "failed") {
+    $("repoEvents").innerHTML += `<br>❌ 分析失败：${esc(d.error || "")}`; return;
+  }
+  repoId = id;
+  renderRepo(d.result || {});
+  loadRepoHistory();
+}
+
+function evText(ev, withLine) {
+  return (ev || []).map(e => {
+    let t = esc(e.path || "");
+    if (withLine && e.line != null) t += `:${esc(e.line)}`;
+    if (e.unverified) t += ' <span class="unverified">未验证</span>';
+    return `<code>${t}</code>`;
+  }).join("、") || "—";
+}
+
+function renderRepo(r) {
+  const meta = r.meta || {};
+  const lang = Object.entries(meta.languages || {}).map(([k, v]) => `${esc(k)}×${v}`).join(", ");
+  const pm = r.project_map || {}, kf = r.key_flow || {};
+  const modulesHtml = (pm.modules || []).map(m => `
+    <div class="repo-card">
+      <div class="rc-head">${esc(m.name)}</div>
+      <div class="rc-body">${esc(m.responsibility)}
+        <div class="repo-ev">关键路径：${(m.key_paths || []).map(p => `<code>${esc(p)}</code>`).join("、") || "—"}</div>
+      </div>
+    </div>`).join("");
+  const stepsHtml = (kf.steps || []).map(s => `
+    <div class="repo-card">
+      <div class="rc-head">${esc(s.order)}. ${esc(s.title)}</div>
+      <div class="rc-body">${esc(s.description)}
+        <div class="repo-ev">证据：${evText(s.evidence, true)}</div>
+      </div>
+    </div>`).join("");
+  const decHtml = (r.decisions || []).map(d => `
+    <div class="repo-card">
+      <div class="rc-head">${esc(d.decision)}</div>
+      <div class="rc-body">理由：${esc(d.rationale)}<br>备选：${esc(d.alternatives)}<br>权衡：${esc(d.tradeoff)}
+        <div class="repo-ev">证据：${evText(d.evidence, false)}</div>
+      </div>
+    </div>`).join("");
+  const cardsHtml = (r.cards || []).map(c => `
+    <div class="repo-card">
+      <div class="rc-head">[${esc(c.category)}] ${esc(c.question)}</div>
+      <div class="rc-body"><b>30 秒：</b>${esc(c.answer_30s)}<br><b>2 分钟：</b>${esc(c.answer_2m)}
+        ${(c.followups || []).length ? `<br><b>追问：</b>${(c.followups || []).map(esc).join(" / ")}` : ""}
+        <div class="repo-ev">证据：${evText(c.evidence, true)}</div>
+      </div>
+    </div>`).join("");
+  $("repoResult").innerHTML = `
+    <div class="repo-meta">文件 ${esc(meta.files || 0)} · 语言 ${lang || "未知"} · Commit ${esc((meta.commit || "").slice(0, 12) || "无")}</div>
+    <div class="repo-sec">一、项目地图</div>
+    <div class="qa">${esc(pm.summary || "")}</div>${modulesHtml}
+    <div class="repo-sec">二、黄金链路</div>
+    <div class="qa"><b>${esc(kf.name || "")}</b></div>${stepsHtml}
+    <div class="repo-sec">三、设计决策</div>${decHtml}
+    <div class="repo-sec">四、面经卡片</div>${cardsHtml}`;
+  $("repoResultCard").classList.remove("hidden");
+}
+
+$("btnRepoExport").addEventListener("click", () => {
+  if (repoId) window.open(apiUrl(`/api/repos/${repoId}/export`), "_blank");
+});
+
+async function loadRepoHistory() {
+  try {
+    const r = await fetch("/api/repos");
+    if (!r.ok) { $("repoHistList").textContent = `加载失败：${await apiErr(r)}`; return; }
+    const items = await r.json();
+    if (!items.length) { $("repoHistList").textContent = "还没有项目分析记录，输入本地仓库路径开始一次深挖"; return; }
+    $("repoHistList").innerHTML = items.map(p => {
+      const st = JOB_ICON[p.status] || esc(p.status);
+      return `<div class="hist-row">
+        <div class="h-main">
+          <div class="h-title">#${p.id} ${esc(p.name)}${p.goal ? ` · ${esc(p.goal)}` : ""}</div>
+          <div class="h-meta">${st} ${esc(p.created_at)} · ${p.files || 0} 文件${p.branch ? ` · ${esc(p.branch)}` : ""}${p.commit ? ` · ${esc(p.commit.slice(0, 8))}` : ""}</div>
+        </div>
+        <button class="btn-sm repo-load" data-id="${p.id}">载入</button>
+        <button class="btn-sm repo-del" data-id="${p.id}">删除</button>
+      </div>`;
+    }).join("");
+  } catch (e) { $("repoHistList").textContent = `网络错误：${e.message}`; }
+}
+
+$("repoHistRefresh").addEventListener("click", loadRepoHistory);
+$("repoHistList").addEventListener("click", async e => {
+  const del = e.target.closest(".repo-del");
+  if (del) {
+    if (!confirm("删除这条项目分析记录？")) return;
+    const r = await fetch(`/api/repos/${del.dataset.id}`, { method: "DELETE" });
+    if (!r.ok) { alert(`删除失败：${await apiErr(r)}`); return; }
+    if (repoId === parseInt(del.dataset.id, 10)) {
+      repoId = null;
+      $("repoResultCard").classList.add("hidden");
+    }
+    loadRepoHistory();
+    return;
+  }
+  const load = e.target.closest(".repo-load");
+  if (!load) return;
+  const id = parseInt(load.dataset.id, 10);
+  try {
+    const r = await fetch(`/api/repos/${id}`);
+    if (!r.ok) { alert(`载入失败：${await apiErr(r)}`); return; }
+    const d = await r.json();
+    if (d.status === "running" || d.status === "pending") {
+      repoId = id;
+      const seq = ++repoPollSeq;
+      setRepoBusy(true);
+      $("repoEvents").textContent = `已接上项目分析 #${id} 的进度…`;
+      repoPoll(id, seq);
+      return;
+    }
+    if (d.status !== "done" || !d.result) {
+      alert(`项目分析 #${id} 状态为 ${d.status}${d.error ? `：${d.error}` : ""}`);
+      return;
+    }
+    repoId = id;
+    $("repoEvents").innerHTML = (d.events || []).map(ev => `▸ ${esc(ev.message)}`).join("<br>");
+    renderRepo(d.result);
+    $("repoResultCard").scrollIntoView({ behavior: "smooth" });
+  } catch (err) { alert(`载入失败：${err.message}`); }
+});
+
 /* ===== 启动恢复：上次未完成/已完成的分析自动挂回 ===== */
 (function restore() {
   loadHistory();
+  loadRepoHistory();
   const s = store.load();
   if (s.analysisId) {
     analysisId = s.analysisId;
     resumeId = s.resumeId || null;
     $("events").textContent = "正在恢复上次的分析…";
-    poll(s.analysisId);
+    startPrepPoll(s.analysisId);
   }
 })();
 </script>

@@ -10,6 +10,16 @@ __pycache__/
 # 运行时数据（SQLite / 向量库 / 上传文件）
 data/
 
+# 本地工具与运行产物
+.run/
+.dsh_tools/
+eval_reports/
+
+# 覆盖率与构建产物
+.coverage
+htmlcov/
+*.egg-info/
+
 # OS
 .DS_Store
 Thumbs.db
