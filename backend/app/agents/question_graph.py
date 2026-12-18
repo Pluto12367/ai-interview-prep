@@ -9,7 +9,7 @@ from typing import Any, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from ..config import get_settings
-from ..kb.ingest import sink_qa
+from ..kb.ingest import sink_qa_many
 from ..kb.store import get_kb
 from ..llm import ask_json
 from . import prompts
@@ -23,15 +23,18 @@ class QuestionState(TypedDict):
     hits: list[dict[str, Any]]
     used_rag: bool
     rag_refs: list[dict[str, Any]]
+    rag_error: str
     questions: list[dict[str, Any]]
 
 
 def retrieve_node(state: QuestionState) -> dict:
+    rag_error = ""
     try:
         hits = get_kb().query(state["topic"], k=get_settings().rag_top_k)
-    except Exception as e:  # noqa: BLE001 embedding 服务失败/维度不匹配时降级为自由生成
+    except Exception as e:  # noqa: BLE001 embedding 不可用时降级为自由生成，但要把原因带回接口
         logger.warning("知识库检索失败，降级为自由生成: %s", e)
         hits = []
+        rag_error = "知识库暂不可用，本题为 AI 自由生成"
     threshold = get_settings().rag_hit_threshold
     good = [h for h in hits if h["score"] >= threshold]
     used_rag = len(good) > 0
@@ -40,6 +43,7 @@ def retrieve_node(state: QuestionState) -> dict:
         "used_rag": used_rag,
         "rag_refs": [{"title": h["metadata"].get("title", ""), "score": round(h["score"], 3),
                       "source": h["metadata"].get("source", "")} for h in good] if used_rag else [],
+        "rag_error": rag_error,
     }
 
 
@@ -55,13 +59,12 @@ def generate_node(state: QuestionState) -> dict:
 
 
 def sink_node(state: QuestionState) -> dict:
-    # 未命中知识库而自由生成的题目回沉，知识库越用越全；回沉失败不影响出题
-    if not state["used_rag"]:
-        for q in state["questions"]:
-            try:
-                sink_qa(state["topic"], q["question"], q["reference_answer"])
-            except Exception as e:  # noqa: BLE001
-                logger.warning("题目回沉知识库失败（忽略）: %s", e)
+    # 未命中知识库而自由生成的题目批量回沉，知识库越用越全；回沉失败不影响出题
+    if not state["used_rag"] and state["questions"]:
+        try:
+            sink_qa_many(state["topic"], state["questions"])
+        except Exception as e:  # noqa: BLE001
+            logger.warning("题目回沉知识库失败（忽略）: %s", e)
     return {}
 
 
@@ -81,9 +84,10 @@ question_graph = build_question_graph()
 
 
 def generate_for_topic(topic: str, count: int = 2) -> dict:
-    """对单个考点出题，返回 {"used_rag": bool, "rag_refs": [...], "questions": [...]}"""
+    """对单个考点出题，返回 {"used_rag", "rag_refs", "questions", "rag_warning"}"""
     final = question_graph.invoke({"topic": topic, "count": count,
                                    "hits": [], "used_rag": False,
-                                   "rag_refs": [], "questions": []})
+                                   "rag_refs": [], "rag_error": "", "questions": []})
     return {"used_rag": final["used_rag"], "rag_refs": final["rag_refs"],
-            "questions": final["questions"]}
+            "questions": final["questions"],
+            "rag_warning": final.get("rag_error") or None}

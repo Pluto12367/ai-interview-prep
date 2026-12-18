@@ -154,7 +154,8 @@ def pause_node(state: InterviewState) -> dict:
     transcript = list(state.get("transcript") or [])
     if answer:
         transcript.append({"role": "user", "content": answer[:2000]})
-    return {"last_answer": answer, "transcript": transcript, "phase": "judging"}
+    # last_answer 同样截断，避免超长回答进入 judge 提示词放大 token 成本
+    return {"last_answer": answer[:2000], "transcript": transcript, "phase": "judging"}
 
 
 def judge_node(state: InterviewState) -> dict:
@@ -192,8 +193,21 @@ def score_node(state: ScoreState) -> dict:
         "transcript": state.get("transcript") or [],
         "gradings": state.get("gradings") or [],
     }, ensure_ascii=False)
-    report = _chat_json(prompts.INTERVIEW_SCORE_SYSTEM, user, task="interview_score")
-    return {"report": report or {}, "phase": "done"}
+    report = _chat_json(prompts.INTERVIEW_SCORE_SYSTEM, user, task="interview_score") or {}
+    # 与逐轮评分做一致性校验：偏差过大时以逐轮均分为准，避免出现「逐轮 8 分、总分 16」
+    gradings = state.get("gradings") or []
+    if gradings:
+        try:
+            avg = sum(int(g.get("grade", 6)) for g in gradings) / len(gradings)
+            expected = max(0, min(100, round(avg * 10)))
+            actual = int(report.get("overall_score", expected))
+            if abs(actual - expected) > 30:
+                logger.warning("总分与逐轮评分偏差过大（%s vs %s），修正为 %s",
+                               actual, expected, expected)
+                report["overall_score"] = expected
+        except (TypeError, ValueError):
+            pass
+    return {"report": report, "phase": "done"}
 
 
 # ---------- 图 ----------
@@ -217,29 +231,44 @@ def build_interview_graph(checkpointer=None):
 
 _saver = None
 _graph = None
-# SqliteSaver 底层是单条 sqlite 连接，官方要求调用方自行同步；
-# 用一把全局锁串行化所有图操作，同时天然消解「同一面试并发作答」的竞争。
-_graph_lock = threading.RLock()
+_init_lock = threading.Lock()
+# 按面试会话加锁：同一场面试的并发操作串行，不同面试可并行（LLM 调用不再持全局锁）。
+# SqliteSaver 自身用 self.lock 保护每次 checkpoint 读写，因此跨会话并发是安全的。
+_thread_locks: dict[int, threading.RLock] = {}
+_thread_locks_guard = threading.Lock()
+
+
+def _iv_lock(iv_id: int) -> threading.RLock:
+    with _thread_locks_guard:
+        lock = _thread_locks.get(iv_id)
+        if lock is None:
+            lock = threading.RLock()
+            _thread_locks[iv_id] = lock
+        return lock
 
 
 def get_graph():
     global _saver, _graph
     if _graph is None:
-        db_path = Path(get_settings().chroma_dir).parent / "graph.db"
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(db_path), check_same_thread=False)
-        # 限制 WAL 高水位，防止长连接下 -wal 文件无限膨胀（实测曾涨到主库 400 倍）
-        conn.execute("PRAGMA journal_size_limit=8388608")  # 8MB
-        _saver = SqliteSaver(conn)
-        _graph = build_interview_graph(checkpointer=_saver)
+        with _init_lock:
+            if _graph is None:
+                db_path = Path(get_settings().chroma_dir).parent / "graph.db"
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+                conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=15)
+                conn.execute("PRAGMA busy_timeout=15000")
+                # 限制 WAL 高水位，防止长连接下 -wal 文件无限膨胀（实测曾涨到主库 400 倍）
+                conn.execute("PRAGMA journal_size_limit=8388608")  # 8MB
+                _saver = SqliteSaver(conn)
+                _graph = build_interview_graph(checkpointer=_saver)
     return _graph
 
 
 def _wal_checkpoint():
-    """主动截断 WAL（面试收尾后调用；此时锁内无并发读写，TRUNCATE 可安全完成）。"""
+    """主动截断 WAL（面试收尾后调用；与 SqliteSaver 共用连接锁，避免并发写冲突）。"""
     if _saver is not None:
         try:
-            _saver.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            with _saver.lock:
+                _saver.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         except sqlite3.Error as e:  # checkpoint 失败不影响业务
             logger.warning("WAL checkpoint 失败（忽略）: %s", e)
 
@@ -276,7 +305,7 @@ def start_interview(iv_id: int, ctx: dict) -> dict:
         "phase": "awaiting",
         "report": None,
     }
-    with _graph_lock:
+    with _iv_lock(iv_id):
         result = _values(get_graph().invoke(state, _thread_config(iv_id)))
     return result
 
@@ -288,9 +317,10 @@ def answer_interview(iv_id: int, content: str, force_end: bool = False) -> dict:
     interrupt 已被消费、作答已进 transcript，但图停在未完成节点。此时再次作答
     不再重发 Command(resume=...)（无 pending interrupt 会报错），而是 invoke(None)
     从断点续跑失败节点——已提交的回答不丢，会话可继续。
+    若断点恢复时显式 force_end=True，则把状态推进到 judge 的 finish 分支直接收尾评分。
     """
     cfg = _thread_config(iv_id)
-    with _graph_lock:
+    with _iv_lock(iv_id):
         graph = get_graph()
         snap = graph.get_state(cfg)
         if not snap or not getattr(snap, "values", None):
@@ -301,7 +331,10 @@ def answer_interview(iv_id: int, content: str, force_end: bool = False) -> dict:
             resume_val = FORCE_END if force_end else content
             result = _values(graph.invoke(Command(resume=resume_val), cfg))
         elif snap.next:
-            # 断点续跑：上次失败遗留的未完成节点，直接从 checkpoint 继续
+            if force_end:
+                # 无 pending interrupt 但图停在未完成节点：显式写入 finish 决策后从 score 收尾
+                graph.update_state(cfg, {"decision": "finish", "phase": "judging"},
+                                   as_node="judge")
             result = _values(graph.invoke(None, cfg))
         else:
             # 图已跑到 END（如上一次调用实际完成但响应丢失），返回现有状态
@@ -313,7 +346,7 @@ def answer_interview(iv_id: int, content: str, force_end: bool = False) -> dict:
 
 def interview_snapshot(iv_id: int) -> dict:
     """从 checkpointer 读当前会话快照（对话全文/逐轮评分/报告）。"""
-    with _graph_lock:
+    with _iv_lock(iv_id):
         snap = get_graph().get_state(_thread_config(iv_id))
     if not snap or not getattr(snap, "values", None):
         raise KeyError(f"会话不存在: {iv_id}")
@@ -322,7 +355,9 @@ def interview_snapshot(iv_id: int) -> dict:
 
 def delete_interview_thread(iv_id: int) -> None:
     """删除会话在 checkpointer 里的全部状态（面试删除时同步清理，防 graph.db 无限增长）。"""
-    with _graph_lock:
+    with _iv_lock(iv_id):
         get_graph()  # 确保 saver 已初始化
         _saver.delete_thread(_thread_config(iv_id)["configurable"]["thread_id"])
         _wal_checkpoint()
+    with _thread_locks_guard:
+        _thread_locks.pop(iv_id, None)
