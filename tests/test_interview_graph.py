@@ -89,3 +89,134 @@ def test_snapshot_after_finish(fake_env, iv_id):
     assert snap["phase"] == "done"
     assert snap["report"]
     assert len(snap["transcript"]) >= 2, "force_end 不能清空已有对话（回归：空列表覆盖 channel）"
+
+
+def test_answer_recovers_after_mid_loop_failure(fake_env, iv_id, monkeypatch):
+    """回归：作答推进到 judge 时 LLM 全通道失败 → interrupt 已消费、图停在断点。
+    再次作答必须从断点续跑（invoke(None) 语义），已提交回答不丢、会话可继续，
+    而不是永久卡死在「无 pending interrupt」。"""
+    import pytest
+    from app.agents import interview_graph as ig
+
+    iv = iv_id
+    ig.start_interview(iv, dict(CTX, max_rounds=3))
+
+    gate = {"fail_once": True}
+    orig = ig._chat_json
+
+    def flaky(system, user, task):
+        if task == "interviewer_judge" and gate["fail_once"]:
+            gate["fail_once"] = False
+            raise RuntimeError("所有 LLM 通道均失败")
+        return orig(system, user, task)
+
+    monkeypatch.setattr(ig, "_chat_json", flaky)
+    with pytest.raises(RuntimeError):
+        ig.answer_interview(iv, "第一次回答")  # pause 已完成、judge 失败
+
+    gate["fail_once"] = False  # 后续恢复正常
+    s = ig.answer_interview(iv, "（重试触发恢复）")
+    assert s["phase"] in ("awaiting", "done"), f"恢复失败，phase={s.get('phase')}"
+    answered = [m["content"] for m in s["transcript"] if m["role"] == "user"]
+    assert "第一次回答" in answered, "断点前已提交的回答不能丢"
+
+
+def test_answer_after_graph_already_finished_returns_state(fake_env, iv_id):
+    """图已跑到 END 后再来一次 answer：返回现有状态而不是抛错（响应丢失/重复提交场景）。"""
+    from app.agents import interview_graph as ig
+
+    iv = iv_id
+    ig.start_interview(iv, dict(CTX, max_rounds=2))
+    for _ in range(5):
+        s = ig.answer_interview(iv, "回答")
+        if s["phase"] == "done":
+            break
+    assert s["phase"] == "done"
+    again = ig.answer_interview(iv, "多余的回答")
+    assert again["phase"] == "done" and again["report"], "重复作答应幂等返回最终状态"
+
+
+def test_delete_interview_thread(fake_env, iv_id):
+    from app.agents import interview_graph as ig
+
+    iv = iv_id
+    ig.start_interview(iv, dict(CTX, max_rounds=3))
+    ig.delete_interview_thread(iv)
+    import pytest
+
+    with pytest.raises(KeyError):
+        ig.interview_snapshot(iv)
+
+
+def test_concurrent_interviews_are_not_serialized(fake_env, iv_id, monkeypatch):
+    """回归：全局锁曾让一场面试的慢 LLM 调用阻塞所有其他面试。"""
+    import threading
+    import time
+
+    from app.agents import interview_graph as ig
+
+    iv1, iv2 = iv_id, iv_id + 1  # 两个不同的面试会话
+    ig.start_interview(iv1, dict(CTX, max_rounds=2))
+    ig.start_interview(iv2, dict(CTX, max_rounds=2))
+    orig = ig._chat_json
+
+    def slow(system, user, task):
+        if task == "interviewer_judge":
+            time.sleep(1.0)
+        return orig(system, user, task)
+
+    monkeypatch.setattr(ig, "_chat_json", slow)
+    errors: list[Exception] = []
+
+    def _answer():
+        try:
+            ig.answer_interview(iv1, "第一次回答")
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    t = threading.Thread(target=_answer, daemon=True)
+    t.start()
+    time.sleep(0.2)
+    t0 = time.monotonic()
+    snap = ig.interview_snapshot(iv2)
+    elapsed = time.monotonic() - t0
+    assert snap["phase"] == "awaiting"
+    assert elapsed < 0.5, f"其他面试的快照被阻塞了 {elapsed:.2f}s"
+    t.join(timeout=5)
+    assert not errors
+
+
+def test_force_end_after_failed_judge_finishes_with_report(fake_env, iv_id, monkeypatch):
+    """回归：断点恢复场景下 force_end 曾被忽略，继续跑旧回答而不是收尾评分。"""
+    import pytest
+    from app.agents import interview_graph as ig
+
+    iv = iv_id
+    ig.start_interview(iv, dict(CTX, max_rounds=3))
+    gate = {"fail_once": True}
+    orig = ig._chat_json
+
+    def flaky(system, user, task):
+        if task == "interviewer_judge" and gate["fail_once"]:
+            gate["fail_once"] = False
+            raise RuntimeError("所有 LLM 通道均失败")
+        return orig(system, user, task)
+
+    monkeypatch.setattr(ig, "_chat_json", flaky)
+    with pytest.raises(RuntimeError):
+        ig.answer_interview(iv, "第一次回答")
+
+    s = ig.answer_interview(iv, "", force_end=True)
+    assert s["phase"] == "done", f"force_end 未收尾，phase={s.get('phase')}"
+    assert s["report"], "force_end 收尾后必须有评分报告"
+
+
+def test_score_node_corrects_inconsistent_total(fake_env, monkeypatch):
+    from app.agents import interview_graph as ig
+
+    def fake_chat(system, user, task):
+        return {"overall_score": 16, "summary": "x"}
+
+    monkeypatch.setattr(ig, "_chat_json", fake_chat)
+    out = ig.score_node({"topic": "t", "transcript": [], "gradings": [{"grade": 8}]})
+    assert out["report"]["overall_score"] == 80

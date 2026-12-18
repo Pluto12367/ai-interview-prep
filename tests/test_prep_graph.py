@@ -21,3 +21,14 @@ def test_run_prep_full_structure(fake_env, sample_jd_text):
     assert nodes == ["parse_jd", "parse_jd",
                      "decompose_topics", "decompose_topics",
                      "align_resume", "align_resume"]
+
+
+def test_run_prep_streams_events_via_callback(fake_env, sample_jd_text):
+    """on_events 回调：每个节点完成即推送，而不是结束时一次性回放（前端实时进度依赖此）。"""
+    from app.agents.prep_graph import run_prep
+
+    batches: list[list] = []
+    result, events = run_prep(sample_jd_text, "张三，会 Python 和 RAG。", on_events=batches.append)
+    assert len(batches) == 3, f"三个节点应各回调一次，实际 {len(batches)}"
+    flat = [e for b in batches for e in b]
+    assert flat == events, "回调事件拼起来应与最终事件流完全一致"

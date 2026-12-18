@@ -6,6 +6,7 @@ from pathlib import Path
 
 from ..agents.prep_graph import run_prep
 from ..agents.question_graph import generate_for_topic
+from ..constants import ALIGNMENT_STATUSES
 from . import judge
 from .schemas import CaseResult, PrepCase, QuestionCase
 
@@ -42,7 +43,7 @@ def _prep_rules(case: PrepCase, result: dict) -> list[str]:
         failures.append(f"high 概率考点 {n_high} < 要求 {case.expect.min_high_probability}")
     if case.expect.valid_statuses:
         bad = [a.get("status") for a in alignments
-               if a.get("status") not in ("covered", "partial", "gap")]
+               if a.get("status") not in ALIGNMENT_STATUSES]
         if bad:
             failures.append(f"对齐出现非法 status: {bad}")
     return failures

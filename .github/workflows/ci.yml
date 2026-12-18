@@ -16,10 +16,27 @@ jobs:
           python-version: "3.13"
           cache: pip
 
-      - name: Install dependencies
+      - name: Install dependencies (locked, reproducible)
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt -r requirements-dev.txt
+          pip install -r requirements-dev.lock
+          pip install ruff
+
+      - name: Lint (ruff)
+        run: ruff check backend scripts tests
 
       - name: Run tests (fake mode, no API keys needed)
         run: python -m pytest tests/ -q
+
+      - name: Eval gate (fake embedding, knowledge-in question cases)
+        env:
+          LLM_PROVIDER: fake
+          LLM_FALLBACK_PROVIDER: ""
+          EMBEDDING_PROVIDER: fake
+          CHROMA_DIR: ${{ runner.temp }}/chroma_eval
+          DATABASE_URL: sqlite:///${{ runner.temp }}/eval.db
+          RAG_HIT_THRESHOLD: "0.08"
+        run: |
+          cd backend
+          python -m app.kb.ingest ../knowledge
+          python ../scripts/run_eval.py --suite question --limit 4

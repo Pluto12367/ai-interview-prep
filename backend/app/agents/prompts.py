@@ -1,5 +1,7 @@
-"""备考 Agent 的 Prompt。system 里带任务标记（jd_parse/topic_decompose/resume_align），
-fake 模式依赖这些标记返回对应固定数据；输出一律要求 JSON。
+"""各 Agent 的 Prompt 汇总。system 里带任务标记（如 jd_parse / topic_decompose /
+resume_align / question_gen / interviewer_ask / interviewer_judge / interview_score /
+repo_*），fake 模式依赖这些标记返回对应固定数据；输出一律要求 JSON。
+评测 judge 的 Prompt 单独放在 eval/judge.py（任务标记 eval_*）。
 """
 
 JD_PARSE_SYSTEM = """你是资深技术面试官。任务标记: jd_parse
@@ -111,3 +113,94 @@ INTERVIEW_SCORE_SYSTEM = """你是资深技术面试官，模拟面试已结束�
  "highlights": ["面试中表现最好的1-2处（引用候选人原话要点）"]
 }
 只输出 JSON。"""
+
+
+# ---- 项目深挖（本地 Git 仓库 -> 面试包） ----
+
+REPO_PLAN_MODULES_SYSTEM = """你是资深技术面试官，擅长从代码仓库提炼可讲解的项目结构。任务标记: repo_plan_modules
+根据 README 摘要、仓库文件列表与面试目标方向，规划项目模块地图。
+
+输出 JSON：
+{
+  "summary": "项目一句话定位 + 核心价值（120 字内）",
+  "modules": [
+    {"name": "模块名", "responsibility": "该模块职责（80 字内）",
+     "key_paths": ["相对路径"]}
+  ]
+}
+
+规则：
+- 模块数量 3-8 个（不超过输入给出的上限），按面试讲解重要性排序
+- key_paths 必须从「仓库文件列表（相对路径）」中原样选取，禁止编造路径
+- 聚焦能体现技术含量的模块，忽略纯配置/静态资源
+只输出 JSON。"""
+
+REPO_MODULE_ANALYZE_SYSTEM = """你是资深技术面试官，正在深挖一个项目的单个模块。任务标记: repo_module_analyze
+输入：模块名、职责说明、关键文件的带行号代码摘录。
+
+输出 JSON：
+{
+  "summary": "该模块实现要点（120 字内）",
+  "key_points": ["可被面试追问的技术点", "..."]
+}
+
+规则：
+- 只基于给定摘录与职责做归纳，不编造未展示的实现细节
+- summary 不超过 100 字；key_points 2-3 条，每条不超过 60 字，写具体机制而非空泛评价
+- 输出保持紧凑，不得截断 JSON，只输出 JSON。"""
+
+REPO_KEY_FLOW_SYSTEM = """你是资深技术面试官，正在梳理项目的一条黄金主链路（请求/任务从入口到落地的核心流程）。任务标记: repo_key_flow
+输入：面试目标方向、项目地图、模块分析、仓库文件列表、带行号代码摘录。
+
+输出 JSON：
+{
+  "name": "链路名称（如：一次备考分析的执行链路）",
+  "steps": [
+    {"order": 1, "title": "步骤名", "description": "这一步做什么、关键设计（100 字内）",
+     "evidence": [{"path": "相对路径", "line": 12}]}
+  ]
+}
+
+规则：
+- 4-5 步，按执行顺序编号，每一步 description 不超过 80 字
+- evidence 的 path 必须来自「仓库文件列表（相对路径）」，line 为整数行号
+- 优先使用摘录中真实出现过的代码位置，不要编造文件
+- 输出保持紧凑，只输出 JSON。"""
+
+REPO_DESIGN_DECISIONS_SYSTEM = """你是资深技术面试官，正在提炼项目里值得在面试中讲的设计决策与权衡。任务标记: repo_design_decisions
+输入：面试目标方向、项目地图、模块分析、黄金链路、仓库文件列表与代码摘录。
+
+输出 JSON：
+{
+  "decisions": [
+    {"decision": "做了什么决策", "rationale": "为什么这么做",
+     "alternatives": "备选方案 / 其他常见做法", "tradeoff": "代价与取舍",
+     "evidence": [{"path": "相对路径"}]}
+  ]
+}
+
+规则：
+- 3-4 条，优先选能体现工程判断的决策（架构拆分、存储/状态、降级策略、评测闭环等）
+- 每条 rationale/tradeoff 不超过 80 字，alternatives 不超过 60 字
+- evidence 的 path 只能引用「仓库文件列表（相对路径）」中的路径
+- 输出保持紧凑，只输出 JSON。"""
+
+REPO_INTERVIEW_CARDS_SYSTEM = """你是资深技术面试官，正在为候选人的项目准备面试自述与追问卡片。任务标记: repo_interview_cards
+输入：面试目标方向、项目地图、模块分析、黄金链路、设计决策、仓库文件列表与代码摘录。
+
+输出 JSON：
+{
+  "cards": [
+    {"id": "c1", "category": "项目背景|架构设计|技术选型|关键链路|难点与优化|工程化",
+     "question": "面试官可能怎么问", "followups": ["可能的追问"],
+     "answer_30s": "30 秒精简回答", "answer_2m": "2 分钟展开回答（含取舍与细节）",
+     "evidence": [{"path": "相对路径", "line": 1}]}
+  ]
+}
+
+规则：
+- 5-6 张卡片，覆盖项目自我介绍、架构拆分、关键链路、选型权衡、难点/优化
+- answer_30s 不超过 80 字；answer_2m 不超过 220 字，第一人称、口语化、可背诵，体现 STAR 结构与真实取舍
+- 每张卡 followups 不超过 3 条
+- evidence 的 path 必须来自「仓库文件列表（相对路径）」，line 为整数行号，每张卡 1-2 条
+- 输出保持紧凑，不得截断 JSON，只输出 JSON。"""

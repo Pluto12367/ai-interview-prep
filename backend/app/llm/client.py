@@ -40,15 +40,18 @@ class OpenAICompatClient:
 
     def chat_json(self, system: str, user: str, temperature: float = 0.2,
                   task: str | None = None) -> dict:
-        resp = self._client.chat.completions.create(
-            model=self._model,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            temperature=temperature,
-            response_format={"type": "json_object"},
-        )
+        try:
+            resp = self._client.chat.completions.create(
+                model=self._model,
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                temperature=temperature,
+                response_format={"type": "json_object"},
+            )
+        except Exception as e:  # noqa: BLE001 SDK 网络/超时/限流/鉴权错误统一包装，交由上层降级
+            raise LLMError(f"{self.name} 调用失败: {e}") from e
         content = resp.choices[0].message.content
         if not content:
             raise LLMError(f"{self.name} 返回内容为空")
@@ -175,6 +178,117 @@ class FakeClient:
         return {"scores": {"on_topic": 6, "answer_quality": 6},
                 "issues": ["fake judge：固定分数，仅用于链路冒烟"]}
 
+    # ---- 项目深挖 ----
+
+    @staticmethod
+    def _fake_repo_paths(user: str, limit: int = 2) -> list[str]:
+        """从 prompt 的「仓库文件列表（相对路径）」段落里挑真实存在的相对路径。"""
+        paths: list[str] = []
+        marker = "仓库文件列表"
+        if marker in user:
+            seg = user.split(marker, 1)[1]
+            for line in seg.splitlines():
+                s = line.strip()
+                if s.startswith("- "):
+                    p = s[2:].strip().strip("`").split("（")[0].strip()
+                    if p and not p.startswith("...") and p not in paths:
+                        paths.append(p)
+                elif paths:
+                    break
+                if len(paths) >= 100:
+                    break
+        visible = [p for p in paths if not p.startswith(".")]
+        code_exts = (".py", ".ts", ".tsx", ".js", ".jsx", ".go", ".java", ".rs")
+        visible.sort(key=lambda p: (0 if p.endswith(code_exts) else 1 if p.endswith(".md") else 2))
+        chosen = (visible or paths)[:limit]
+        return chosen or ["README.md"]
+
+    def _fake_repo_plan_modules(self, user: str) -> dict:
+        paths = self._fake_repo_paths(user, 4)
+        p1 = paths[0]
+        p2 = paths[1] if len(paths) > 1 else p1
+        return {
+            "summary": "一个结构清晰、可扩展的工程项目，核心链路围绕入口编排与业务处理展开。",
+            "modules": [
+                {"name": "核心入口与编排",
+                 "responsibility": "负责应用入口、请求路由与核心流程编排。",
+                 "key_paths": [p1]},
+                {"name": "业务与数据层",
+                 "responsibility": "承担核心业务处理、数据模型与外部依赖集成。",
+                 "key_paths": [p2]},
+            ],
+        }
+
+    def _fake_repo_module_analyze(self, user: str) -> dict:
+        return {
+            "summary": "该模块职责边界清晰，核心流程集中且有明确的扩展点。",
+            "key_points": ["入口与主流程职责分离，便于定位问题", "关键路径有结构化数据传递，便于测试与扩展"],
+        }
+
+    def _fake_repo_key_flow(self, user: str) -> dict:
+        paths = self._fake_repo_paths(user, 3)
+        p1 = paths[0]
+        p2 = paths[1] if len(paths) > 1 else p1
+        return {
+            "name": "核心请求主链路",
+            "steps": [
+                {"order": 1, "title": "入口接收请求",
+                 "description": "由入口模块接收输入并完成参数校验。",
+                 "evidence": [{"path": p1, "line": 1}]},
+                {"order": 2, "title": "核心业务处理",
+                 "description": "调用核心业务模块完成主要处理流程并组装结构化结果。",
+                 "evidence": [{"path": p2, "line": 1}]},
+                {"order": 3, "title": "返回与持久化",
+                 "description": "统一输出结果或写入存储，并记录可观测信息。",
+                 "evidence": [{"path": p1, "line": 1}]},
+            ],
+        }
+
+    def _fake_repo_design_decisions(self, user: str) -> dict:
+        p = self._fake_repo_paths(user, 1)[0]
+        return {
+            "decisions": [
+                {"decision": "采用模块化分层组织代码",
+                 "rationale": "职责分离，便于独立测试与后续扩展。",
+                 "alternatives": "单体脚本式实现 / 全部逻辑堆在入口文件",
+                 "tradeoff": "增加少量目录与接口设计成本，换来可维护性。",
+                 "evidence": [{"path": p}]},
+                {"decision": "关键链路显式编排而非隐式调用",
+                 "rationale": "流程可见、易调试，也便于替换单个环节。",
+                 "alternatives": "隐式回调或硬编码流程",
+                 "tradeoff": "需要维护编排层，但显著降低模块耦合。",
+                 "evidence": [{"path": p}]},
+            ],
+        }
+
+    def _fake_repo_interview_cards(self, user: str) -> dict:
+        paths = self._fake_repo_paths(user, 3)
+        p1 = paths[0]
+        p2 = paths[1] if len(paths) > 1 else p1
+        p3 = paths[2] if len(paths) > 2 else p1
+        return {
+            "cards": [
+                {"id": "c1", "category": "项目背景",
+                 "question": "请用一分钟介绍这个项目解决了什么问题？",
+                 "followups": ["你负责哪一部分？", "项目最大的工程价值是什么？"],
+                 "answer_30s": "这是一个围绕核心业务链路设计的工程项目，用模块化结构解决流程编排与扩展问题。",
+                 "answer_2m": "项目从真实需求出发，把入口、业务处理与数据层拆开：入口负责校验与编排，业务层承担核心逻辑，数据层负责持久化与外部集成。这样拆分后每个环节可独立测试，也方便替换实现，代价是需要维护少量接口约定。",
+                 "evidence": [{"path": p1, "line": 1}]},
+                {"id": "c2", "category": "架构设计",
+                 "question": "项目的模块是怎么划分的？为什么这样划分？",
+                 "followups": ["模块之间如何通信？", "如果某个模块故障会怎样？"],
+                 "answer_30s": "按职责边界拆成入口编排、业务处理和基础设施层，降低耦合。",
+                 "answer_2m": "我按变更频率和职责边界做拆分：入口层只做参数校验与流程编排，业务层集中核心规则，基础设施层封装存储与外部调用。这样业务变化时不需要动入口与存储细节，代价是跨层调用需要更清晰的数据结构约定。",
+                 "evidence": [{"path": p2, "line": 1}]},
+                {"id": "c3", "category": "难点与优化",
+                 "question": "项目里遇到的最难的问题是什么？你是怎么解决的？",
+                 "followups": ["如何验证优化有效？", "还有哪些可以继续改进的点？"],
+                 "answer_30s": "难点在于关键链路的状态与异常处理，我通过显式编排和结构化输出来收敛复杂度。",
+                 "answer_2m": "最难的是让核心链路在异常场景下仍然可定位、可恢复。我先用显式流程把每一步输入输出结构化，再补充兜底与日志，最后用自动化测试覆盖异常分支。优化后问题定位更快，代价是多维护了一层编排与校验代码。",
+                 "evidence": [{"path": p3, "line": 1}]},
+            ],
+        }
+
 
 def _build_client(provider: str, settings: Settings):
     if provider == "deepseek":
@@ -201,18 +315,26 @@ class LLMRouter:
                   task: str | None = None) -> dict:
         settings = get_settings()
         providers = [settings.llm_provider]
-        if settings.llm_fallback_provider and settings.llm_fallback_provider != settings.llm_provider:
-            providers.append(settings.llm_fallback_provider)
+        fallback = settings.llm_fallback_provider
+        if fallback and fallback != settings.llm_provider:
+            if fallback == "fake" and settings.llm_provider != "fake":
+                # 禁止生产链路把真实故障静默降级成固定假数据
+                logger.warning("LLM_FALLBACK_PROVIDER=fake 已忽略：fake 只能作为主通道联调模式")
+            else:
+                providers.append(fallback)
         if settings.fake_llm:
             providers = ["fake"]
 
         last_error: Exception | None = None
-        for provider in providers:
+        for idx, provider in enumerate(providers):
             try:
                 client = _build_client(provider, settings)
                 logger.info("LLM 调用 provider=%s task=%s", provider, task)
-                return client.chat_json(system, user, temperature, task)
-            except Exception as e:  # 网络/限流/Key 无效等一律降级
+                result = client.chat_json(system, user, temperature, task)
+                if idx > 0:
+                    logger.warning("LLM 主通道失败，已降级到 provider=%s task=%s", provider, task)
+                return result
+            except LLMError as e:  # 仅捕获模型调用层错误，编程错误不应被吞掉
                 last_error = e
                 logger.warning("provider=%s 调用失败，尝试降级: %s", provider, e)
         raise LLMError(f"所有 LLM 通道均失败: {last_error}")
@@ -221,3 +343,26 @@ class LLMRouter:
 @lru_cache
 def get_llm() -> LLMRouter:
     return LLMRouter()
+
+
+def ask_json(system: str, user: str, task: str, temperature: float = 0.2) -> dict:
+    """chat_json + schema 校验：输出不符合 TASK_SCHEMAS[task] 时，把校验错误
+    反馈给模型重试一次；仍失败抛 LLMError，而不是让坏 dict 流进业务层。"""
+    from pydantic import ValidationError
+
+    from .schemas import TASK_SCHEMAS
+
+    schema = TASK_SCHEMAS.get(task)
+    last_err: Exception | None = None
+    for attempt in (1, 2):
+        data = get_llm().chat_json(system, user, temperature=temperature, task=task)
+        if schema is None:
+            return data
+        try:
+            return schema.model_validate(data).model_dump()
+        except ValidationError as e:
+            last_err = e
+            logger.warning("task=%s 第 %d 次输出不符合 schema: %s", task, attempt, e)
+            user = (f"{user}\n\n[上次输出未通过结构校验：{str(e)[:400]}。"
+                    "请严格按 system 约定的 JSON 结构重新输出，不要缺字段]")
+    raise LLMError(f"task={task} 输出连续不符合 schema: {last_err}")
