@@ -1,3 +1,5 @@
 -r requirements.txt
 pytest>=8.0
+pytest-cov>=5.0
+ruff>=0.6
 fpdf2>=2.7

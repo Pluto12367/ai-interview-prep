@@ -1,9 +1,12 @@
-from datetime import datetime
+import logging
+from datetime import datetime, timezone
 
-from sqlalchemy import JSON, DateTime, ForeignKey, String, Text, create_engine, event, func
+from sqlalchemy import JSON, DateTime, ForeignKey, String, Text, create_engine, event, func, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 
 from .config import get_settings
+
+logger = logging.getLogger(__name__)
 
 
 class Base(DeclarativeBase):
@@ -102,14 +105,50 @@ class Interview(Base):
     analysis: Mapped["Analysis"] = relationship()
 
 
+class RepoProject(Base):
+    """一个本地 Git 仓库的面试包分析任务与结果。"""
+
+    __tablename__ = "repo_projects"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    path: Mapped[str] = mapped_column(Text)
+    name: Mapped[str] = mapped_column(String(255), default="")
+    goal: Mapped[str] = mapped_column(Text, default="")
+    commit: Mapped[str] = mapped_column(String(64), default="")
+    branch: Mapped[str] = mapped_column(String(255), default="")
+    status: Mapped[str] = mapped_column(String(32), default="pending")  # pending/running/done/failed
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    meta: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+
 _engine = None
 _SessionLocal = None
 
 
-def _migrate_columns(engine) -> None:
-    """create_all 只建新表、不会给旧表加列：这里补历史版本缺的列（幂等，已存在则跳过）。"""
-    from sqlalchemy import text
+def local_time_str(dt: datetime | None, fmt: str = "%m-%d %H:%M", tz=None) -> str:
+    """把数据库中的时间转为本地时区展示。
 
+    SQLite 的 CURRENT_TIMESTAMP / func.now() 返回 UTC 无时区时间，
+    直接 strftime 展示会比本地时间（如 UTC+8）早 8 小时。
+    """
+    if dt is None:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(tz).strftime(fmt)
+
+
+def _migrate_columns(engine) -> None:
+    """create_all 只建新表、不会给旧表加列：这里显式检查并补齐历史版本缺的列。
+
+    不再用 except Exception: pass 静默吞错——迁移失败必须记录日志并向上抛出，
+    避免服务带着缺失列启动后在首次查询时崩溃且无从诊断。
+    """
     ddl = [
         ("analyses", "position", "VARCHAR(255) DEFAULT ''"),
         ("analyses", "topic_total", "INTEGER DEFAULT 0"),
@@ -119,10 +158,18 @@ def _migrate_columns(engine) -> None:
     ]
     with engine.begin() as conn:
         for table, col, col_type in ddl:
+            rows = conn.execute(text(f"PRAGMA table_info({table})")).fetchall()
+            if not rows:  # 表不存在（理论上 create_all 已建），跳过
+                continue
+            cols = {row[1] for row in rows}
+            if col in cols:
+                continue
             try:
                 conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {col_type}"))
-            except Exception:  # noqa: BLE001 列已存在（duplicate column）
-                pass
+                logger.info("数据库迁移：已为 %s 补充列 %s", table, col)
+            except Exception as e:  # noqa: BLE001
+                logger.exception("数据库迁移失败：%s.%s", table, col)
+                raise RuntimeError(f"数据库迁移失败（{table}.{col}）: {e}") from e
 
 
 def get_engine():
@@ -130,16 +177,19 @@ def get_engine():
     if _engine is None:
         settings = get_settings()
         url = settings.database_url
-        # check_same_thread 是 SQLite 专属参数，换其他库时不能传
-        connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
+        # check_same_thread / timeout 是 SQLite 专属参数，换其他库时不能传
+        connect_args = {"check_same_thread": False, "timeout": 15} if url.startswith("sqlite") else {}
         _engine = create_engine(url, connect_args=connect_args)
 
-        def _enable_fk(dbapi_conn, _):
-            # SQLite 默认不执行外键约束，显式打开
+        def _sqlite_pragmas(dbapi_conn, _):
+            # SQLite 默认不执行外键约束；开启 WAL 与 busy_timeout 降低多线程写锁冲突
             dbapi_conn.execute("PRAGMA foreign_keys=ON")
+            dbapi_conn.execute("PRAGMA busy_timeout=15000")
+            dbapi_conn.execute("PRAGMA journal_mode=WAL")
+            dbapi_conn.execute("PRAGMA synchronous=NORMAL")
 
         if url.startswith("sqlite"):
-            event.listen(_engine, "connect", _enable_fk)
+            event.listen(_engine, "connect", _sqlite_pragmas)
 
         _SessionLocal = sessionmaker(bind=_engine, autoflush=False, expire_on_commit=False)
         Base.metadata.create_all(_engine)
@@ -167,5 +217,7 @@ def make_session():
 def _reset_engines():
     """测试专用：丢弃模块级 engine 缓存，让下一次 get_engine 读新配置。"""
     global _engine, _SessionLocal
+    if _engine is not None:
+        _engine.dispose()
     _engine = None
     _SessionLocal = None
